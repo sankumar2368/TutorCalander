@@ -1,0 +1,159 @@
+{
+  "entities": {
+    "TutorSettings": {
+      "title": "TutorSettings",
+      "description": "Personal timezone preferences, split per-day IST working hours, multi-link Google Calendar sync with company tags, reminder preferences, app theme, and onboarding state.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated Firebase UID owning this settings document."
+        },
+        "primaryTimeZoneId": {
+          "type": "string",
+          "description": "Fixed primary IANA timezone identifier (Asia/Kolkata)."
+        },
+        "selectedTimeZoneIds": {
+          "type": "array",
+          "description": "Additional enabled IANA timezone identifiers displayed on the dashboard."
+        },
+        "customTimeZoneIds": {
+          "type": "array",
+          "description": "Custom international IANA timezone identifiers added via search."
+        },
+        "workingHours": {
+          "type": "object",
+          "description": "Map of weekday name (MONDAY..SUNDAY) to enabled flag, bounds, and up to 4 split IST working segments."
+        },
+        "seededDefaults": {
+          "type": "boolean",
+          "description": "Whether initial default schedule sources have been created for this account."
+        },
+        "googleCalendarSyncEnabled": {
+          "type": "boolean",
+          "description": "Whether two-way sync with the logged-in Google account's primary calendar is enabled."
+        },
+        "googleCalendarSourceId": {
+          "type": "string",
+          "description": "Company tag / ScheduleSource ID assigned to events imported from the logged-in Google Calendar."
+        },
+        "calendarIcsUrl": {
+          "type": "string",
+          "description": "Legacy optional Google Calendar iCal (.ics) feed URL."
+        },
+        "calendarLinks": {
+          "type": "array",
+          "description": "List of up to 12 HTTPS iCal (.ics) calendar links, each tagged with a company ScheduleSource ID."
+        },
+        "lastCalendarSyncAt": {
+          "type": "integer",
+          "description": "Epoch milliseconds timestamp of the last successful calendar sync."
+        },
+        "themeId": {
+          "type": "string",
+          "enum": ["DAYLIGHT_STUDIO", "JAIPUR_TERRACOTTA", "ROYAL_INDIGO", "MIDNIGHT_SLATE"],
+          "description": "Selected visual theme."
+        },
+        "reminderEnabled": {
+          "type": "boolean",
+          "description": "Whether heads-up push session reminders are active."
+        },
+        "reminderMinutesBefore": {
+          "type": "integer",
+          "description": "Minutes before session start to trigger heads-up reminder (1..180)."
+        },
+        "reminderToneUri": {
+          "type": "string",
+          "description": "Content URI of the selected custom or suggested notification tone."
+        },
+        "reminderToneTitle": {
+          "type": "string",
+          "description": "Human-readable name of the selected notification tone."
+        },
+        "autoRefreshEnabled": {
+          "type": "boolean",
+          "description": "Whether battery-safe 30-second foreground calendar auto-refresh is enabled."
+        },
+        "tutorialCompleted": {
+          "type": "boolean",
+          "description": "Whether the tutor has completed the first-launch onboarding tutorial."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on every write."
+        }
+      },
+      "required": [
+        "userId",
+        "primaryTimeZoneId",
+        "selectedTimeZoneIds",
+        "customTimeZoneIds",
+        "workingHours",
+        "seededDefaults",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ScheduleSource": {
+      "title": "ScheduleSource",
+      "description": "Manual teaching company or personal source tag with calendar accent color.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "name": { "type": "string" },
+        "colorHex": { "type": "string" },
+        "sortOrder": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "name", "colorHex", "sortOrder", "createdAt", "updatedAt"]
+    },
+    "ScheduleBlock": {
+      "title": "ScheduleBlock",
+      "description": "A single-date or recurring weekly blocked session anchored in Asia/Kolkata (IST).",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "title": { "type": "string" },
+        "sourceId": { "type": "string" },
+        "blockKind": { "type": "string", "enum": ["BOOKED_CLASS", "COMPANY_BLOCK"] },
+        "recurrenceType": { "type": "string", "enum": ["SINGLE", "WEEKLY"] },
+        "dateIso": { "type": "string" },
+        "daysOfWeek": { "type": "array" },
+        "startDateIso": { "type": "string" },
+        "endDateIso": { "type": "string" },
+        "startMinuteIst": { "type": "integer" },
+        "endMinuteIst": { "type": "integer" },
+        "notes": { "type": "string" },
+        "externalEventId": { "type": "string" },
+        "syncOrigin": { "type": "string", "enum": ["MANUAL", "GOOGLE_CALENDAR", "ICS_LINK"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId", "title", "sourceId", "blockKind", "recurrenceType",
+        "daysOfWeek", "startMinuteIst", "endMinuteIst", "notes", "createdAt", "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/TutorSettings" },
+      "description": "Personal timezone configuration, split working hours, calendar links, reminders, and theme (doc ID: profile)."
+    },
+    "/users/{userId}/sources/{sourceId}": {
+      "schema": { "$ref": "#/entities/ScheduleSource" },
+      "description": "Color-coded schedule sources representing teaching companies and personal tags."
+    },
+    "/users/{userId}/blocks/{blockId}": {
+      "schema": { "$ref": "#/entities/ScheduleBlock" },
+      "description": "Single-date and recurring weekly blocked sessions and synced calendar events."
+    }
+  }
+}

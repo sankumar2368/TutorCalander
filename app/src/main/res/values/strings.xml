@@ -1,0 +1,37 @@
+<resources>
+    <string name="app_name">Tutor Calendar</string>
+    <string name="tagline_personal_command_centre">Personal Scheduling Command Centre</string>
+    <string name="auth_headline">One calendar for every class and time zone.</string>
+    <string name="auth_subtitle">Consolidate commitments from every teaching company, see accurate DST-aware open slots, and share parent-ready availability in seconds.</string>
+    <string name="auth_sign_in_google">Sign in with Google</string>
+    <string name="auth_private_note">Private personal workspace synced securely to your Google account.</string>
+    <string name="cd_settings">Open Settings</string>
+    <string name="cd_share_availability">Share Availability</string>
+    <string name="cd_add_block">Add Schedule Block</string>
+    <string name="cd_back">Navigate back</string>
+    <string name="cd_previous_week">Previous week</string>
+    <string name="cd_next_week">Next week</string>
+    <string name="cd_previous_month">Previous month</string>
+    <string name="cd_next_month">Next month</string>
+    <string name="cd_copy_text">Copy availability text</string>
+    <string name="cd_share_text">Share availability text</string>
+    <string name="cd_studio_hero">Daylight tutor desk illustration</string>
+    <string name="action_today">Today</string>
+    <string name="action_share">Share</string>
+    <string name="action_add_block">Add Block</string>
+    <string name="action_save_settings">Save Settings</string>
+    <string name="action_sign_out">Sign Out</string>
+    <string name="tab_day">Day</string>
+    <string name="tab_month">Month</string>
+    <string name="tab_settings">Settings</string>
+    <string name="label_settings">Settings</string>
+    <string name="label_my_time_zones">My Time Zones</string>
+    <string name="label_schedule_sources">Schedule Sources</string>
+    <string name="label_working_hours">Working Hours (IST)</string>
+    <string name="label_share_availability">Share Availability</string>
+    <string name="credit_made_with_love">Made with ❤️ Sandeep Kumar · 2027</string>
+    <string name="credit_suggestion_mail">For suggestions, mail at sandeepk.desk@gmail.com</string>
+    <string name="support_email">sandeepk.desk@gmail.com</string>
+    <string name="share_app_subject">Tutor Calendar — Personal Teaching Scheduler</string>
+    <string name="share_app_message">Check out Tutor Calendar — a personal multi-timezone teaching scheduler with split working hours, Google Calendar &amp; iCal sync, clash alerts, and instant parent availability sharing! Built by Sandeep Kumar.</string>
+</resources>

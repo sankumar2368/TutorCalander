@@ -1,0 +1,6 @@
+{
+  "name": "Tutor Calendar",
+  "description": "Personal tutor scheduling command centre with accurate multi-timezone DST clocks, custom schedule sources, per-day working hours, and parent-ready availability sharing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
