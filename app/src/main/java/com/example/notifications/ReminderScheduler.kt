@@ -14,6 +14,8 @@ import android.media.Ringtone
 import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
+import android.provider.Settings
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -36,16 +38,23 @@ data class ReminderToneOption(
 )
 
 /**
- * Battery-friendly heads-up reminder scheduler & custom/suggested notification tone manager.
+ * Reliable, battery-friendly heads-up reminder scheduler & custom/suggested notification tone manager.
+ * Fixes:
+ * - Uses proper monochrome vector drawable smallIcon (never adaptive mipmap icon) so notifications render on API 24-36.
+ * - Uses exact alarms (USE_EXACT_ALARM / setExactAndAllowWhileIdle) so pre-class reminders fire right on time.
+ * - Immediately alerts (deduplicated) if a newly added/synced session is already inside the lead-time window.
  * - Uses WhatsApp-style IMPORTANCE_HIGH channels with vibration + custom sound URI.
- * - Schedules only the next 24 hours (max 15 alarms) using lightweight setAndAllowWhileIdle alarms.
  */
 object ReminderScheduler {
 
-    private const val CHANNEL_PREFIX = "tutor_heads_up_"
+    private const val TAG = "ReminderScheduler"
+    private const val CHANNEL_PREFIX = "tutor_heads_up_v2_"
     private const val BASE_REQUEST_CODE = 4200
-    private const val MAX_SCHEDULED_ALARMS = 15
-    private val WHATSAPP_STYLE_VIBRATION = longArrayOf(0L, 220L, 120L, 220L)
+    private const val TIMED_TEST_REQUEST_CODE = 4998
+    private const val MAX_SCHEDULED_ALARMS = 20
+    private const val PREFS_NAME = "tutor_reminder_dedup_prefs"
+    private const val KEY_NOTIFIED_KEYS = "notified_session_keys"
+    private val WHATSAPP_STYLE_VIBRATION = longArrayOf(0L, 250L, 120L, 250L)
 
     @Volatile
     private var activePreviewRingtone: Ringtone? = null
@@ -61,10 +70,27 @@ object ReminderScheduler {
         }
     }
 
+    fun areNotificationsEnabledInOs(context: Context): Boolean {
+        return hasNotificationPermission(context) &&
+            NotificationManagerCompat.from(context).areNotificationsEnabled()
+    }
+
+    fun openAppNotificationSettings(context: Context) {
+        val intent = Intent().apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                action = Settings.ACTION_APP_NOTIFICATION_SETTINGS
+                putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            } else {
+                action = Settings.ACTION_APPLICATION_DETAILS_SETTINGS
+                data = Uri.fromParts("package", context.packageName, null)
+            }
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(intent) }
+    }
+
     /**
-     * Builds a curated list of real playable suggested tones on the user's device,
-     * starting with Default Notification, Gentle Alarm, and Classic Ringtone plus
-     * built-in system notification chimes.
+     * Builds a curated list of real playable suggested tones on the user's device.
      */
     fun loadSuggestedTones(context: Context): List<ReminderToneOption> {
         val result = mutableListOf<ReminderToneOption>()
@@ -127,9 +153,7 @@ object ReminderScheduler {
     }
 
     fun stopTonePreview() {
-        runCatching {
-            activePreviewRingtone?.stop()
-        }
+        runCatching { activePreviewRingtone?.stop() }
         activePreviewRingtone = null
     }
 
@@ -139,10 +163,12 @@ object ReminderScheduler {
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            // Clean up stale channels if the user switched notification tones
+            // Remove older/stale Tutor reminder channels so the active tone always applies
             nm.notificationChannels
-                .filter { it.id.startsWith(CHANNEL_PREFIX) && it.id != channelId }
-                .forEach { old -> nm.deleteNotificationChannel(old.id) }
+                .filter {
+                    (it.id.startsWith("tutor_heads_up_") && it.id != channelId)
+                }
+                .forEach { old -> runCatching { nm.deleteNotificationChannel(old.id) } }
 
             if (nm.getNotificationChannel(channelId) == null) {
                 val soundUri = resolveSoundUri(toneUriString)
@@ -153,13 +179,15 @@ object ReminderScheduler {
 
                 val channel = NotificationChannel(
                     channelId,
-                    "Session Reminders",
+                    "Session Heads-Up Reminders",
                     NotificationManager.IMPORTANCE_HIGH
                 ).apply {
-                    description = "Heads-up WhatsApp-style alerts before upcoming classes and blocked sessions."
+                    description = "WhatsApp-style top heads-up alerts before upcoming classes and newly synced sessions."
                     enableVibration(true)
                     vibrationPattern = WHATSAPP_STYLE_VIBRATION
                     enableLights(true)
+                    setShowBadge(true)
+                    setBypassDnd(false)
                     lockscreenVisibility = Notification.VISIBILITY_PUBLIC
                     setSound(soundUri, audioAttrs)
                 }
@@ -176,7 +204,15 @@ object ReminderScheduler {
         body: String,
         toneUriString: String
     ): Boolean {
-        if (!hasNotificationPermission(context)) return false
+        if (!hasNotificationPermission(context)) {
+            Log.w(TAG, "POST_NOTIFICATIONS not granted; skipping heads-up notification")
+            return false
+        }
+        if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) {
+            Log.w(TAG, "Notifications disabled at OS level for this app")
+            return false
+        }
+
         val channelId = ensureReminderChannel(context, toneUriString)
         val soundUri = resolveSoundUri(toneUriString)
 
@@ -191,7 +227,7 @@ object ReminderScheduler {
         )
 
         val builder = NotificationCompat.Builder(context, channelId)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_notification_calendar)
             .setContentTitle(title)
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
@@ -199,17 +235,24 @@ object ReminderScheduler {
             .setCategory(NotificationCompat.CATEGORY_REMINDER)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setVibrate(WHATSAPP_STYLE_VIBRATION)
+            .setWhen(System.currentTimeMillis())
+            .setShowWhen(true)
             .setAutoCancel(true)
             .setContentIntent(contentPendingIntent)
 
         if (soundUri != null) {
             builder.setSound(soundUri)
+        } else {
+            builder.setDefaults(NotificationCompat.DEFAULT_SOUND or NotificationCompat.DEFAULT_VIBRATE)
         }
 
-        return runCatching {
+        return try {
             NotificationManagerCompat.from(context).notify(notificationId, builder.build())
             true
-        }.getOrDefault(false)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to post heads-up notification", e)
+            false
+        }
     }
 
     fun sendTestHeadsUpNotification(context: Context, settings: TutorSettings): Boolean {
@@ -217,25 +260,84 @@ object ReminderScheduler {
         return showHeadsUpReminder(
             context = context,
             notificationId = 4999,
-            title = "Tutor Calendar · Reminder Preview",
-            body = "Heads-up alert active (${lead} min before each session · ${settings.reminderToneTitle}).",
+            title = "Tutor Calendar · Heads-Up Active",
+            body = "You'll get a top alert $lead min before each session (${settings.reminderToneTitle}).",
             toneUriString = settings.reminderToneUri
         )
     }
 
     /**
-     * Schedules lightweight alarms for upcoming sessions in the next 24 hours.
-     * Cancels stale alarms first so edits/deletions stay in sync with zero battery waste.
+     * Schedules a real AlarmManager test notification 5 seconds from now so the tutor
+     * can lock/minimize the app and verify end-to-end timed push delivery.
      */
-    fun scheduleUpcomingReminders(
+    fun scheduleTimedTestNotification(context: Context, settings: TutorSettings, delaySeconds: Int = 5): Boolean {
+        if (!areNotificationsEnabledInOs(context)) return false
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return false
+        ensureReminderChannel(context, settings.reminderToneUri)
+
+        val triggerAtMs = System.currentTimeMillis() + delaySeconds * 1000L
+        val intent = Intent(context, SessionReminderReceiver::class.java).apply {
+            putExtra(SessionReminderReceiver.EXTRA_TITLE, "Tutor Calendar · Timed Alert Working!")
+            putExtra(
+                SessionReminderReceiver.EXTRA_BODY,
+                "Background alarm delivered on time (${settings.reminderMinutesBefore} min lead · ${settings.reminderToneTitle})."
+            )
+            putExtra(SessionReminderReceiver.EXTRA_TONE_URI, settings.reminderToneUri)
+            putExtra(SessionReminderReceiver.EXTRA_NOTIF_ID, TIMED_TEST_REQUEST_CODE)
+        }
+        val pi = PendingIntent.getBroadcast(
+            context,
+            TIMED_TEST_REQUEST_CODE,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return scheduleAlarmSafely(alarmManager, triggerAtMs, pi)
+    }
+
+    /**
+     * Posts a heads-up notification when background sync discovers newly assigned sessions
+     * while the app was closed.
+     */
+    fun notifyBackgroundNewSessions(
         context: Context,
         settings: TutorSettings,
-        blocks: List<ScheduleBlock>,
+        newBlocks: List<ScheduleBlock>,
         sourcesById: Map<String, ScheduleSource>
     ) {
-        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+        if (!settings.reminderEnabled || newBlocks.isEmpty()) return
+        if (!areNotificationsEnabledInOs(context)) return
 
-        // Cancel existing scheduled slots
+        val first = newBlocks.first()
+        val srcName = sourcesById[first.sourceId]?.name ?: "Synced Calendar"
+        val timeRange = "${TimeZoneCatalog.formatMinutesOfDay(first.startMinuteIst)}–${TimeZoneCatalog.formatMinutesOfDay(first.endMinuteIst)} IST"
+
+        val title = if (newBlocks.size == 1) {
+            "New Session Assigned · ${first.title}"
+        } else {
+            "${newBlocks.size} New Sessions Synced"
+        }
+        val body = if (newBlocks.size == 1) {
+            val datePrefix = first.dateIso?.let { "$it · " } ?: ""
+            "$srcName · $datePrefix$timeRange (reminder scheduled)"
+        } else {
+            "Includes ${first.title} ($srcName · $timeRange) and ${newBlocks.size - 1} more. Reminders scheduled."
+        }
+
+        showHeadsUpReminder(
+            context = context,
+            notificationId = 4850,
+            title = title,
+            body = body,
+            toneUriString = settings.reminderToneUri
+        )
+    }
+
+    /**
+     * Schedules exact on-time alarms for upcoming sessions in the next 36 hours.
+     * Also immediately fires (once) for any session already inside its pre-class reminder window.
+     */
+    fun cancelAllScheduledReminders(context: Context) {
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
         for (slotIdx in 0 until MAX_SCHEDULED_ALARMS) {
             val cancelIntent = Intent(context, SessionReminderReceiver::class.java)
             val existingPi = PendingIntent.getBroadcast(
@@ -249,20 +351,33 @@ object ReminderScheduler {
                 existingPi.cancel()
             }
         }
+    }
 
-        if (!settings.reminderEnabled || !hasNotificationPermission(context)) return
+    fun scheduleUpcomingReminders(
+        context: Context,
+        settings: TutorSettings,
+        blocks: List<ScheduleBlock>,
+        sourcesById: Map<String, ScheduleSource>
+    ): Int {
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return 0
 
-        // Ensure notification channel exists with latest tone before alarms fire
+        // Cancel previously scheduled reminder slots
+        cancelAllScheduledReminders(context)
+
+        if (!settings.reminderEnabled || !areNotificationsEnabledInOs(context)) return 0
+
         ensureReminderChannel(context, settings.reminderToneUri)
 
         val nowMs = Instant.now().toEpochMilli()
-        val horizonMs = nowMs + 24L * 60L * 60L * 1000L
+        val horizonMs = nowMs + 36L * 60L * 60L * 1000L
         val leadMinutes = settings.reminderMinutesBefore.coerceIn(1, 180)
         val todayIst = LocalDate.now(TimeZoneCatalog.IST_ZONE)
-        val candidateDates = listOf(todayIst, todayIst.plusDays(1))
+        val candidateDates = listOf(todayIst, todayIst.plusDays(1), todayIst.plusDays(2))
 
         data class PlannedAlarm(
+            val dedupKey: String,
             val triggerAtMs: Long,
+            val startMs: Long,
             val title: String,
             val body: String
         )
@@ -278,12 +393,43 @@ object ReminderScheduler {
                 )
                 val startMs = startZdt.toInstant().toEpochMilli()
                 val triggerMs = startMs - leadMinutes * 60_000L
-                if (triggerMs in (nowMs + 5_000L)..horizonMs) {
-                    val sourceName = sourcesById[block.sourceId]?.name ?: "Blocked"
-                    val timeRange = "${TimeZoneCatalog.formatMinutesOfDay(block.startMinuteIst)}–${TimeZoneCatalog.formatMinutesOfDay(block.endMinuteIst)} IST"
+                val sourceName = sourcesById[block.sourceId]?.name ?: "Blocked"
+                val istTimeRange = "${TimeZoneCatalog.formatMinutesOfDay(block.startMinuteIst)}–${TimeZoneCatalog.formatMinutesOfDay(block.endMinuteIst)} IST"
+                val studentZoneSuffix = block.studentTimeZoneId
+                    ?.takeIf { it.isNotBlank() && it != TimeZoneCatalog.IST_ZONE.id }
+                    ?.let { tzId ->
+                        runCatching {
+                            val converted = TimeZoneCatalog.convertIstIntervalToZone(
+                                istDate = date,
+                                startMinuteIst = block.startMinuteIst,
+                                endMinuteIst = block.endMinuteIst,
+                                targetZoneIdStr = tzId
+                            )
+                            " (${converted.rangeWithAbbrev})"
+                        }.getOrNull()
+                    }
+                    ?: ""
+                val timeRange = "$istTimeRange$studentZoneSuffix"
+                val dedupKey = "${block.id.ifBlank { block.title }}_${date}_${block.startMinuteIst}_$leadMinutes"
+
+                if (nowMs in triggerMs until startMs) {
+                    // Already inside the reminder window before session starts -> notify immediately once
+                    if (markAsNotifiedIfNew(context, dedupKey)) {
+                        val minsLeft = ((startMs - nowMs) / 60_000L).coerceAtLeast(1L)
+                        showHeadsUpReminder(
+                            context = context,
+                            notificationId = BASE_REQUEST_CODE + abs(dedupKey.hashCode()) % 500,
+                            title = "Starting in $minsLeft min · ${block.title}",
+                            body = "$sourceName · $timeRange",
+                            toneUriString = settings.reminderToneUri
+                        )
+                    }
+                } else if (triggerMs in (nowMs + 2_000L)..horizonMs) {
                     planned.add(
                         PlannedAlarm(
+                            dedupKey = dedupKey,
                             triggerAtMs = triggerMs,
+                            startMs = startMs,
                             title = "In $leadMinutes min · ${block.title}",
                             body = "$sourceName · $timeRange"
                         )
@@ -292,6 +438,7 @@ object ReminderScheduler {
             }
         }
 
+        var scheduledCount = 0
         planned
             .sortedBy { it.triggerAtMs }
             .take(MAX_SCHEDULED_ALARMS)
@@ -309,10 +456,50 @@ object ReminderScheduler {
                     intent,
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                 )
-                runCatching {
-                    alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, alarm.triggerAtMs, pi)
+                if (scheduleAlarmSafely(alarmManager, alarm.triggerAtMs, pi)) {
+                    scheduledCount++
                 }
             }
+        return scheduledCount
+    }
+
+    private fun scheduleAlarmSafely(
+        alarmManager: AlarmManager,
+        triggerAtMs: Long,
+        pendingIntent: PendingIntent
+    ): Boolean {
+        return try {
+            val canExact = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                alarmManager.canScheduleExactAlarms()
+            } else {
+                true
+            }
+            if (canExact) {
+                alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, pendingIntent)
+            } else {
+                alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, pendingIntent)
+            }
+            true
+        } catch (se: SecurityException) {
+            Log.w(TAG, "Exact alarm unavailable, falling back to setAndAllowWhileIdle", se)
+            runCatching {
+                alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, pendingIntent)
+                true
+            }.getOrDefault(false)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to schedule reminder alarm", e)
+            false
+        }
+    }
+
+    private fun markAsNotifiedIfNew(context: Context, key: String): Boolean {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val existing = prefs.getStringSet(KEY_NOTIFIED_KEYS, emptySet())?.toMutableSet() ?: mutableSetOf()
+        if (key in existing) return false
+        if (existing.size > 80) existing.clear()
+        existing.add(key)
+        prefs.edit().putStringSet(KEY_NOTIFIED_KEYS, existing).apply()
+        return true
     }
 
     private fun resolveSoundUri(toneUriString: String): Uri? {

@@ -179,11 +179,127 @@ val MidnightSlatePalette = TutorPalette(
     mandanaGold = Color(0xFFFBBF24)
 )
 
+val EmeraldGardenPalette = TutorPalette(
+    themeId = AppThemeId.EMERALD_GARDEN,
+    isDark = false,
+    background = Color(0xFFF3F8F5),
+    surface = Color(0xFFFCFFFD),
+    surfaceMuted = Color(0xFFE7F2EC),
+    border = Color(0xFFCDE2D6),
+    borderStrong = Color(0xFFA6CBB6),
+    ink = Color(0xFF10241B),
+    inkSecondary = Color(0xFF355446),
+    inkMuted = Color(0xFF5D7B6D),
+    accent = Color(0xFF047857),
+    accentDark = Color(0xFF065F46),
+    accentSoft = Color(0xFFECFDF5),
+    accentBorder = Color(0xFFA7F3D0),
+    available = Color(0xFF0F766E),
+    availableDark = Color(0xFF115E59),
+    availableSoft = Color(0xFFF0FDFA),
+    availableBorder = Color(0xFF99F6E4),
+    conflict = Color(0xFFB45309),
+    conflictSoft = Color(0xFFFFFBEB),
+    conflictBorder = Color(0xFFFDE68A),
+    danger = Color(0xFFDC2626),
+    dangerSoft = Color(0xFFFEF2F2),
+    mandanaPattern = Color(0xFF047857).copy(alpha = 0.15f),
+    mandanaGold = Color(0xFFC88A1E)
+)
+
+val SaffronLotusPalette = TutorPalette(
+    themeId = AppThemeId.SAFFRON_LOTUS,
+    isDark = false,
+    background = Color(0xFFFFFAF3),
+    surface = Color(0xFFFFFEFB),
+    surfaceMuted = Color(0xFFFDF1DF),
+    border = Color(0xFFF0D9BC),
+    borderStrong = Color(0xFFE0BC92),
+    ink = Color(0xFF2B170F),
+    inkSecondary = Color(0xFF634031),
+    inkMuted = Color(0xFF8C6655),
+    accent = Color(0xFFB91C4A),
+    accentDark = Color(0xFF911438),
+    accentSoft = Color(0xFFFFF1F5),
+    accentBorder = Color(0xFFFECDD9),
+    available = Color(0xFF0F766E),
+    availableDark = Color(0xFF115E59),
+    availableSoft = Color(0xFFF0FDFA),
+    availableBorder = Color(0xFF99F6E4),
+    conflict = Color(0xFFD97706),
+    conflictSoft = Color(0xFFFFFBEB),
+    conflictBorder = Color(0xFFFDE68A),
+    danger = Color(0xFFDC2626),
+    dangerSoft = Color(0xFFFEF2F2),
+    mandanaPattern = Color(0xFFB91C4A).copy(alpha = 0.14f),
+    mandanaGold = Color(0xFFD97706)
+)
+
+val PeacockTealPalette = TutorPalette(
+    themeId = AppThemeId.PEACOCK_TEAL,
+    isDark = false,
+    background = Color(0xFFF2F9FA),
+    surface = Color(0xFFFDFFFF),
+    surfaceMuted = Color(0xFFE3F2F5),
+    border = Color(0xFFC5E1E6),
+    borderStrong = Color(0xFF9DC7D0),
+    ink = Color(0xFF0E232B),
+    inkSecondary = Color(0xFF345460),
+    inkMuted = Color(0xFF5A7985),
+    accent = Color(0xFF0E7490),
+    accentDark = Color(0xFF155E75),
+    accentSoft = Color(0xFFECFEFF),
+    accentBorder = Color(0xFFA5F3FC),
+    available = Color(0xFF059669),
+    availableDark = Color(0xFF047857),
+    availableSoft = Color(0xFFECFDF5),
+    availableBorder = Color(0xFFA7F3D0),
+    conflict = Color(0xFFD97706),
+    conflictSoft = Color(0xFFFFFBEB),
+    conflictBorder = Color(0xFFFDE68A),
+    danger = Color(0xFFDC2626),
+    dangerSoft = Color(0xFFFEF2F2),
+    mandanaPattern = Color(0xFF0E7490).copy(alpha = 0.15f),
+    mandanaGold = Color(0xFFD97706)
+)
+
+val ObsidianGoldPalette = TutorPalette(
+    themeId = AppThemeId.OBSIDIAN_GOLD,
+    isDark = true,
+    background = Color(0xFF0E0C0A),
+    surface = Color(0xFF181512),
+    surfaceMuted = Color(0xFF241F1A),
+    border = Color(0xFF362E25),
+    borderStrong = Color(0xFF4D4134),
+    ink = Color(0xFFF8F4EC),
+    inkSecondary = Color(0xFFD6CCBE),
+    inkMuted = Color(0xFFA39686),
+    accent = Color(0xFFEAB308),
+    accentDark = Color(0xFFFACC15),
+    accentSoft = Color(0xFF332609),
+    accentBorder = Color(0xFF713F12),
+    available = Color(0xFF34D399),
+    availableDark = Color(0xFF6EE7B7),
+    availableSoft = Color(0xFF064E3B).copy(alpha = 0.45f),
+    availableBorder = Color(0xFF059669).copy(alpha = 0.55f),
+    conflict = Color(0xFFFB923C),
+    conflictSoft = Color(0xFF431407).copy(alpha = 0.65f),
+    conflictBorder = Color(0xFFC2410C),
+    danger = Color(0xFFF87171),
+    dangerSoft = Color(0xFF450A0A).copy(alpha = 0.6f),
+    mandanaPattern = Color(0xFFEAB308).copy(alpha = 0.16f),
+    mandanaGold = Color(0xFFFACC15)
+)
+
 fun paletteForTheme(themeId: AppThemeId): TutorPalette = when (themeId) {
     AppThemeId.DAYLIGHT_STUDIO -> DaylightStudioPalette
     AppThemeId.JAIPUR_TERRACOTTA -> JaipurTerracottaPalette
     AppThemeId.ROYAL_INDIGO -> RoyalIndigoPalette
     AppThemeId.MIDNIGHT_SLATE -> MidnightSlatePalette
+    AppThemeId.EMERALD_GARDEN -> EmeraldGardenPalette
+    AppThemeId.SAFFRON_LOTUS -> SaffronLotusPalette
+    AppThemeId.PEACOCK_TEAL -> PeacockTealPalette
+    AppThemeId.OBSIDIAN_GOLD -> ObsidianGoldPalette
 }
 
 val LocalTutorPalette = staticCompositionLocalOf { DaylightStudioPalette }

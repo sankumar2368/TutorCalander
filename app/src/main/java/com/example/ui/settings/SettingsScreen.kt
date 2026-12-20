@@ -86,11 +86,13 @@ import com.example.domain.TimeZoneOption
 import com.example.model.AppThemeId
 import com.example.model.DayWorkingHours
 import com.example.model.PRIMARY_TIME_ZONE_ID
+import com.example.model.ScheduleBlock
 import com.example.model.ScheduleSource
 import com.example.model.TutorSettings
 import com.example.model.WorkingHourSegment
-import com.example.ui.blocks.MinuteOfDayPickerDialog
+import com.example.ui.blocks.ClockTimePickerDialog
 import com.example.ui.components.MandanaCornerBackdrop
+import com.example.ui.components.MandanaPageBackground
 import com.example.ui.components.MandanaStampStrip
 import com.example.ui.theme.LocalTutorPalette
 import com.example.ui.theme.MonoFontFamily
@@ -111,6 +113,7 @@ private data class SegmentPickerTarget(
 fun SettingsScreen(
     settings: TutorSettings,
     sources: List<ScheduleSource>,
+    blocks: List<ScheduleBlock> = emptyList(),
     nowInstant: Instant,
     userEmail: String?,
     userDisplayName: String?,
@@ -121,6 +124,7 @@ fun SettingsScreen(
     onSaveSettings: (TutorSettings) -> Unit,
     onSelectTheme: (AppThemeId) -> Unit,
     onUpdateReminderSettings: (enabled: Boolean, minutesBefore: Int, toneUri: String, toneTitle: String) -> Unit,
+    onUpdateAlarmSettings: (enabled: Boolean, minutesBefore: Int, toneUri: String, toneTitle: String) -> Unit = { _, _, _, _ -> },
     onToggleAutoRefresh: (Boolean) -> Unit,
     onConnectOrSyncGoogleCalendar: () -> Unit,
     onDisconnectGoogleCalendar: () -> Unit,
@@ -208,6 +212,7 @@ fun SettingsScreen(
                 .padding(innerPadding),
             contentAlignment = Alignment.TopCenter
         ) {
+            MandanaPageBackground(modifier = Modifier.fillMaxSize())
             LazyColumn(
                 modifier = Modifier
                     .fillMaxSize()
@@ -228,6 +233,17 @@ fun SettingsScreen(
                     ReminderSettingsCard(
                         settings = settings,
                         onUpdateReminder = onUpdateReminderSettings,
+                        onNotify = onNotify
+                    )
+                }
+
+                // 2b. AUTOMATIC FIRST-CLASS ALARM & TUNES
+                item(key = "first_class_alarm") {
+                    FirstClassAlarmCard(
+                        settings = settings,
+                        blocks = blocks,
+                        nowInstant = nowInstant,
+                        onUpdateAlarm = onUpdateAlarmSettings,
                         onNotify = onNotify
                     )
                 }
@@ -963,17 +979,18 @@ fun SettingsScreen(
         val seg = currentSegments.getOrNull(segTarget.segmentIndex) ?: WorkingHourSegment()
         val dayName = segTarget.day.name.lowercase(Locale.US).replaceFirstChar { it.uppercase() }
 
-        MinuteOfDayPickerDialog(
+        ClockTimePickerDialog(
             title = "$dayName Part ${segTarget.segmentIndex + 1} ${if (segTarget.isStart) "Start" else "End"} (IST)",
             currentMinute = if (segTarget.isStart) seg.startMinute else seg.endMinute,
             allowMidnightEnd = !segTarget.isStart,
             onDismiss = { activeSegmentPicker = null },
             onSelect = { picked ->
                 val updatedSeg = if (segTarget.isStart) {
-                    val newEnd = if (seg.endMinute <= picked) (picked + 60).coerceAtMost(1440) else seg.endMinute
-                    WorkingHourSegment(picked, newEnd)
+                    val safeStart = picked.coerceIn(0, 1439)
+                    val newEnd = if (seg.endMinute <= safeStart) (safeStart + 60).coerceAtMost(1440) else seg.endMinute
+                    WorkingHourSegment(safeStart, newEnd)
                 } else {
-                    if (picked <= seg.startMinute) seg else seg.copy(endMinute = picked)
+                    if (picked <= seg.startMinute) seg else seg.copy(endMinute = picked.coerceIn(1, 1440))
                 }
                 val nextSegments = currentSegments.toMutableList().apply {
                     if (segTarget.segmentIndex in indices) set(segTarget.segmentIndex, updatedSeg)
@@ -1071,6 +1088,23 @@ private fun TimeZoneCheckboxRow(
                     style = MaterialTheme.typography.bodySmall,
                     color = palette.inkMuted
                 )
+                val dstNote = remember(option.zoneId) {
+                    TimeZoneCatalog.nextDstTransitionLabel(option.zoneId)
+                }
+                if (dstNote != null) {
+                    val dstActive = TimeZoneCatalog.isDstActiveNow(option.zoneId)
+                    Text(
+                        text = if (dstActive) "Auto DST active · $dstNote" else "Auto DST · $dstNote",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.availableDark
+                    )
+                } else {
+                    Text(
+                        text = "Fixed offset · No DST",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.inkMuted
+                    )
+                }
             }
         }
 
@@ -1082,7 +1116,7 @@ private fun TimeZoneCheckboxRow(
                 color = palette.inkSecondary
             )
             if (canRemove) {
-                IconButton(onClick = onRemoveCustom, modifier = Modifier.size(32.dp)) {
+                IconButton(onClick = onRemoveCustom) {
                     Icon(
                         imageVector = Icons.Rounded.Close,
                         contentDescription = "Remove ${option.displayName}",

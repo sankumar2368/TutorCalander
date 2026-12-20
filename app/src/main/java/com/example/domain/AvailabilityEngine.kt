@@ -24,6 +24,7 @@ sealed interface TimelineEntry {
         val block: ScheduleBlock,
         val source: ScheduleSource?,
         val hasOverlap: Boolean = false,
+        val studentZoneInterval: FormattedZoneInterval? = null,
         override val startMinuteIst: Int,
         override val endMinuteIst: Int,
         override val zoneIntervals: List<FormattedZoneInterval>
@@ -35,6 +36,13 @@ sealed interface TimelineEntry {
         override val zoneIntervals: List<FormattedZoneInterval>
     ) : TimelineEntry
 }
+
+data class ClashPair(
+    val first: ScheduleBlock,
+    val second: ScheduleBlock,
+    val overlapStartMinuteIst: Int,
+    val overlapEndMinuteIst: Int
+)
 
 data class DayScheduleResult(
     val dateIst: LocalDate,
@@ -48,7 +56,8 @@ data class DayScheduleResult(
     val totalBlockedMinutes: Int,
     val bookedMinutes: Int,
     val companyBlockMinutes: Int,
-    val availableMinutes: Int
+    val availableMinutes: Int,
+    val clashPairs: List<ClashPair> = emptyList()
 )
 
 data class ShareFormatOption(
@@ -72,9 +81,65 @@ object AvailabilityEngine {
                 if (startDate != null && dateIst.isBefore(startDate)) return false
                 val endDate = block.endDateIso?.let { parseIsoDateOrNull(it) }
                 if (endDate != null && dateIst.isAfter(endDate)) return false
+                if (block.excludedDatesIso.isNotEmpty() && dateIst.toString() in block.excludedDatesIso) {
+                    return false
+                }
                 true
             }
         }
+    }
+
+    /** Returns true when a weekly block would normally occur on [dateIst] but was cancelled/excluded. */
+    fun isCancelledOccurrence(block: ScheduleBlock, dateIst: LocalDate): Boolean {
+        if (block.recurrenceType != RecurrenceType.WEEKLY) return false
+        if (dateIst.dayOfWeek !in block.daysOfWeek) return false
+        if (block.excludedDatesIso.isEmpty() || dateIst.toString() !in block.excludedDatesIso) return false
+        val startDate = block.startDateIso?.let { parseIsoDateOrNull(it) }
+        if (startDate != null && dateIst.isBefore(startDate)) return false
+        val endDate = block.endDateIso?.let { parseIsoDateOrNull(it) }
+        if (endDate != null && dateIst.isAfter(endDate)) return false
+        return true
+    }
+
+    /** Returns all distinct overlapping pairs among active sessions occurring on the same date. */
+    fun computeClashPairs(dayBlocks: List<ScheduleBlock>): List<ClashPair> {
+        if (dayBlocks.size < 2) return emptyList()
+        val sorted = dayBlocks.sortedWith(
+            compareBy<ScheduleBlock> { it.startMinuteIst }.thenBy { it.endMinuteIst }
+        )
+        val pairs = mutableListOf<ClashPair>()
+        for (i in sorted.indices) {
+            val a = sorted[i]
+            for (j in i + 1 until sorted.size) {
+                val b = sorted[j]
+                if (b.startMinuteIst >= a.endMinuteIst) break
+                val overlapStart = maxOf(a.startMinuteIst, b.startMinuteIst)
+                val overlapEnd = minOf(a.endMinuteIst, b.endMinuteIst)
+                if (overlapEnd > overlapStart) {
+                    pairs.add(ClashPair(a, b, overlapStart, overlapEnd))
+                }
+            }
+        }
+        return pairs
+    }
+
+    /** Computes all dates in [startDate]..[endDate] inclusive that have at least one timing clash. */
+    fun computeClashDatesInRange(
+        startDate: LocalDate,
+        endDate: LocalDate,
+        blocks: List<ScheduleBlock>
+    ): Set<LocalDate> {
+        if (blocks.size < 2 || endDate.isBefore(startDate)) return emptySet()
+        val result = mutableSetOf<LocalDate>()
+        var cursor = startDate
+        while (!cursor.isAfter(endDate)) {
+            val dayBlocks = blocks.filter { occursOnDate(it, cursor) }
+            if (computeClashPairs(dayBlocks).isNotEmpty()) {
+                result.add(cursor)
+            }
+            cursor = cursor.plusDays(1)
+        }
+        return result
     }
 
     /**
@@ -174,12 +239,24 @@ object AvailabilityEngine {
                     targetZoneIdStr = tzId
                 )
             }
+            val studentZoneInterval = block.studentTimeZoneId
+                ?.takeIf { it.isNotBlank() && it != PRIMARY_TIME_ZONE_ID }
+                ?.let { studentTz ->
+                    zones.firstOrNull { it.zoneId == studentTz }
+                        ?: TimeZoneCatalog.convertIstIntervalToZone(
+                            istDate = dateIst,
+                            startMinuteIst = block.startMinuteIst,
+                            endMinuteIst = block.endMinuteIst,
+                            targetZoneIdStr = studentTz
+                        )
+                }
             val blockKey = block.id.ifBlank { "idx_$idx" }
             entries.add(
                 TimelineEntry.BlockItem(
                     block = block,
                     source = sourcesById[block.sourceId],
                     hasOverlap = blockKey in overlappingIds,
+                    studentZoneInterval = studentZoneInterval,
                     startMinuteIst = block.startMinuteIst,
                     endMinuteIst = block.endMinuteIst,
                     zoneIntervals = zones
@@ -229,6 +306,8 @@ object AvailabilityEngine {
                 .sortedBy { it.startMinuteIst }
         )
 
+        val clashPairs = computeClashPairs(dayBlocks)
+
         return DayScheduleResult(
             dateIst = dateIst,
             workingHoursEnabled = workingEnabled,
@@ -241,7 +320,8 @@ object AvailabilityEngine {
             totalBlockedMinutes = allBlockedRanges.sumOf { it.durationMinutes },
             bookedMinutes = bookedRanges.sumOf { it.durationMinutes },
             companyBlockMinutes = companyBlockRanges.sumOf { it.durationMinutes },
-            availableMinutes = freeIntervals.sumOf { it.durationMinutes }
+            availableMinutes = freeIntervals.sumOf { it.durationMinutes },
+            clashPairs = clashPairs
         )
     }
 

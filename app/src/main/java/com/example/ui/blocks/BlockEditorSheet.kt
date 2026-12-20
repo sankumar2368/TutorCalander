@@ -23,9 +23,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Cancel
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.EventBusy
+import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
@@ -83,11 +87,14 @@ fun BlockEditorDialog(
     onDismiss: () -> Unit,
     onSave: (ScheduleBlock) -> Unit,
     onDelete: (String) -> Unit,
-    onQuickAddSource: (name: String, colorHex: String, sortOrder: Int, onCreated: (String) -> Unit) -> Unit
+    onQuickAddSource: (name: String, colorHex: String, sortOrder: Int, onCreated: (String) -> Unit) -> Unit,
+    onRequestReschedule: ((ScheduleBlock, LocalDate) -> Unit)? = null,
+    onRequestCancel: ((ScheduleBlock, LocalDate) -> Unit)? = null
 ) {
     val palette = LocalTutorPalette.current
     val existing = editorState.existingBlock
     val isEditing = existing != null
+    val isReadOnlySynced = isEditing && existing != null && !existing.isManualBlock
     val sourcesById = remember(sources) { sources.associateBy { it.id } }
 
     var title by remember(editorState) { mutableStateOf(existing?.title ?: "") }
@@ -126,10 +133,12 @@ fun BlockEditorDialog(
         mutableIntStateOf(editorState.initialEndMinuteIst)
     }
     var notes by remember(editorState) { mutableStateOf(existing?.notes ?: "") }
+    var studentTimeZoneId by remember(editorState) { mutableStateOf(existing?.studentTimeZoneId) }
 
     var showStartTimePicker by remember { mutableStateOf(false) }
     var showEndTimePicker by remember { mutableStateOf(false) }
     var showQuickSourceDialog by remember { mutableStateOf(false) }
+    var showStudentTzSearch by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var showClashConfirmDialog by remember { mutableStateOf(false) }
     var validationError by remember { mutableStateOf<String?>(null) }
@@ -137,7 +146,7 @@ fun BlockEditorDialog(
     // All new manual sessions and synced events count under Blocked (BlockKind.COMPANY_BLOCK)
     val candidateBlock = remember(
         existing, title, selectedSourceId, recurrenceType,
-        singleDate, weeklyStartDate, selectedDays, startMinuteIst, endMinuteIst, notes
+        singleDate, weeklyStartDate, selectedDays, startMinuteIst, endMinuteIst, notes, studentTimeZoneId
     ) {
         ScheduleBlock(
             id = existing?.id ?: "",
@@ -153,7 +162,9 @@ fun BlockEditorDialog(
             endMinuteIst = endMinuteIst,
             notes = notes.trim(),
             externalEventId = existing?.externalEventId,
-            syncOrigin = existing?.syncOrigin ?: SyncOrigin.MANUAL
+            syncOrigin = existing?.syncOrigin ?: SyncOrigin.MANUAL,
+            studentTimeZoneId = studentTimeZoneId?.takeIf { it.isNotBlank() && it != TimeZoneCatalog.IST_ZONE.id },
+            excludedDatesIso = existing?.excludedDatesIso ?: emptyList()
         )
     }
 
@@ -213,30 +224,103 @@ fun BlockEditorDialog(
                         .padding(horizontal = 20.dp, vertical = 16.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    // Unified Blocked notice pill
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = palette.accentSoft,
-                        border = BorderStroke(1.dp, palette.accentBorder)
+                    // Synced calendar read-only notice OR manual quick Reschedule/Cancel bar
+                    if (isReadOnlySynced && existing != null) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = palette.availableSoft,
+                            border = BorderStroke(1.dp, palette.availableBorder)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Sync,
+                                    contentDescription = "Synced calendar event",
+                                    tint = palette.availableDark,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "Synced automatically from ${existing.syncOrigin.displayLabel}. To reschedule or cancel this event, update it in your calendar — changes sync here automatically. You can still set a Student Time Zone below.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.availableDark
+                                )
+                            }
+                        }
+                    } else if (isEditing && existing != null && existing.isManualBlock &&
+                        (onRequestReschedule != null || onRequestCancel != null)
                     ) {
                         Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.EventBusy,
-                                contentDescription = null,
-                                tint = palette.accentDark,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "Counts under Blocked · Automatically removed from open teaching availability.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = palette.accentDark
-                            )
+                            if (onRequestReschedule != null) {
+                                OutlinedButton(
+                                    onClick = { onRequestReschedule(existing, editorState.initialDateIst) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("editor_reschedule_button"),
+                                    shape = RoundedCornerShape(12.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Schedule,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Reschedule")
+                                }
+                            }
+                            if (onRequestCancel != null) {
+                                OutlinedButton(
+                                    onClick = { onRequestCancel(existing, editorState.initialDateIst) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("editor_cancel_class_button"),
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = palette.danger),
+                                    border = BorderStroke(1.dp, palette.danger.copy(alpha = 0.55f))
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Cancel,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Cancel Class")
+                                }
+                            }
+                        }
+                    } else {
+                        // Unified Blocked notice pill
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = palette.accentSoft,
+                            border = BorderStroke(1.dp, palette.accentBorder)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.EventBusy,
+                                    contentDescription = null,
+                                    tint = palette.accentDark,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "Counts under Blocked · Automatically removed from open teaching availability.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.accentDark
+                                )
+                            }
                         }
                     }
 
@@ -244,11 +328,12 @@ fun BlockEditorDialog(
                     OutlinedTextField(
                         value = title,
                         onValueChange = {
-                            if (it.length <= 120) {
+                            if (!isReadOnlySynced && it.length <= 120) {
                                 title = it
                                 validationError = null
                             }
                         },
+                        enabled = !isReadOnlySynced,
                         label = { Text("Session / Student / Block Title") },
                         placeholder = { Text("e.g. Maya — AP Physics or Turito Hold") },
                         singleLine = true,
@@ -311,90 +396,36 @@ fun BlockEditorDialog(
                         }
                     }
 
-                    // Recurrence Toggle: One-Time vs Weekly
-                    Column {
-                        Text(
-                            text = "Schedule Frequency",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = palette.ink
-                        )
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            RecurrenceType.entries.forEach { type ->
-                                val selected = recurrenceType == type
-                                Surface(
-                                    modifier = Modifier.weight(1f),
-                                    onClick = { recurrenceType = type },
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = if (selected) palette.ink else palette.background,
-                                    border = BorderStroke(1.dp, if (selected) palette.ink else palette.border)
-                                ) {
-                                    Box(
-                                        modifier = Modifier.padding(vertical = 10.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = type.displayLabel,
-                                            style = MaterialTheme.typography.labelLarge,
-                                            color = if (selected) {
-                                                if (palette.isDark) Color(0xFF0B1120) else Color.White
-                                            } else {
-                                                palette.inkSecondary
-                                            }
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Date or Weekday Selector
-                    if (recurrenceType == RecurrenceType.SINGLE) {
-                        DateStepperRow(
-                            label = "Date (IST)",
-                            date = singleDate,
-                            onChange = { singleDate = it }
-                        )
-                    } else {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    // Recurrence Toggle, Date & Time Window (editable only for manual blocks)
+                    if (!isReadOnlySynced) {
+                        Column {
                             Text(
-                                text = "Repeats Every",
+                                text = "Schedule Frequency",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = palette.ink
                             )
+                            Spacer(modifier = Modifier.height(6.dp))
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                DayOfWeek.entries.forEach { day ->
-                                    val chosen = day in selectedDays
+                                RecurrenceType.entries.forEach { type ->
+                                    val selected = recurrenceType == type
                                     Surface(
                                         modifier = Modifier.weight(1f),
-                                        onClick = {
-                                            selectedDays = if (chosen && selectedDays.size > 1) {
-                                                selectedDays - day
-                                            } else {
-                                                selectedDays + day
-                                            }
-                                        },
+                                        onClick = { recurrenceType = type },
                                         shape = RoundedCornerShape(10.dp),
-                                        color = if (chosen) palette.accent else palette.background,
-                                        border = BorderStroke(
-                                            1.dp,
-                                            if (chosen) palette.accent else palette.border
-                                        )
+                                        color = if (selected) palette.ink else palette.background,
+                                        border = BorderStroke(1.dp, if (selected) palette.ink else palette.border)
                                     ) {
                                         Box(
-                                            modifier = Modifier.padding(vertical = 9.dp),
+                                            modifier = Modifier.padding(vertical = 10.dp),
                                             contentAlignment = Alignment.Center
                                         ) {
                                             Text(
-                                                text = day.name.take(2),
-                                                style = MaterialTheme.typography.labelMedium,
-                                                color = if (chosen) {
+                                                text = type.displayLabel,
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = if (selected) {
                                                     if (palette.isDark) Color(0xFF0B1120) else Color.White
                                                 } else {
                                                     palette.inkSecondary
@@ -404,75 +435,282 @@ fun BlockEditorDialog(
                                     }
                                 }
                             }
+                        }
+
+                        if (recurrenceType == RecurrenceType.SINGLE) {
                             DateStepperRow(
-                                label = "Starting From (IST)",
-                                date = weeklyStartDate,
-                                onChange = { weeklyStartDate = it }
+                                label = "Date (IST)",
+                                date = singleDate,
+                                onChange = { singleDate = it }
                             )
+                        } else {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    text = "Repeats Every",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = palette.ink
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    DayOfWeek.entries.forEach { day ->
+                                        val chosen = day in selectedDays
+                                        Surface(
+                                            modifier = Modifier.weight(1f),
+                                            onClick = {
+                                                selectedDays = if (chosen && selectedDays.size > 1) {
+                                                    selectedDays - day
+                                                } else {
+                                                    selectedDays + day
+                                                }
+                                            },
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = if (chosen) palette.accent else palette.background,
+                                            border = BorderStroke(
+                                                1.dp,
+                                                if (chosen) palette.accent else palette.border
+                                            )
+                                        ) {
+                                            Box(
+                                                modifier = Modifier.padding(vertical = 9.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text(
+                                                    text = day.name.take(2),
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = if (chosen) {
+                                                        if (palette.isDark) Color(0xFF0B1120) else Color.White
+                                                    } else {
+                                                        palette.inkSecondary
+                                                    }
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                DateStepperRow(
+                                    label = "Starting From (IST)",
+                                    date = weeklyStartDate,
+                                    onChange = { weeklyStartDate = it }
+                                )
+                            }
+                        }
+
+                        // Start & End Time (IST)
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = "Time Window (Asia/Kolkata · IST)",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = palette.ink
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                TimePickerTile(
+                                    modifier = Modifier.weight(1f),
+                                    label = "Start (IST)",
+                                    minuteOfDay = startMinuteIst,
+                                    onClick = { showStartTimePicker = true }
+                                )
+                                TimePickerTile(
+                                    modifier = Modifier.weight(1f),
+                                    label = "End (IST)",
+                                    minuteOfDay = endMinuteIst,
+                                    onClick = { showEndTimePicker = true }
+                                )
+                            }
+                        }
+                    } else {
+                        // Read-only time summary for synced events
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = palette.background,
+                            border = BorderStroke(1.dp, palette.border)
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = "SYNCED SCHEDULE (IST)",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.inkMuted
+                                )
+                                Text(
+                                    text = "${TimeZoneCatalog.formatShortDate(previewDate)} · ${TimeZoneCatalog.formatMinutesOfDay(startMinuteIst)} – ${TimeZoneCatalog.formatMinutesOfDay(endMinuteIst)} IST",
+                                    fontFamily = MonoFontFamily,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = palette.ink
+                                )
+                            }
                         }
                     }
 
-                    // Start & End Time (IST)
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            text = "Time Window (Asia/Kolkata · IST)",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = palette.ink
-                        )
+                    // Session / Student Time Zone Selector (Shows IST + Selected Student TZ on the card!)
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            TimePickerTile(
-                                modifier = Modifier.weight(1f),
-                                label = "Start (IST)",
-                                minuteOfDay = startMinuteIst,
-                                onClick = { showStartTimePicker = true }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Public,
+                                    contentDescription = null,
+                                    tint = palette.accent,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Student / Session Time Zone",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = palette.ink
+                                )
+                            }
+                            TextButton(
+                                onClick = { showStudentTzSearch = true },
+                                modifier = Modifier.testTag("search_student_tz_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Search,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Text("Other TZ")
+                            }
+                        }
+                        Text(
+                            text = "Optional: pick this student's timezone so this block shows IST + their local time.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.inkMuted
+                        )
+                        val quickZones = remember(settings.customTimeZoneIds, studentTimeZoneId) {
+                            val list = mutableListOf<String>()
+                            TimeZoneCatalog.BUILT_IN_US_ZONES.forEach { list.add(it.zoneId) }
+                            settings.customTimeZoneIds.forEach { if (it !in list) list.add(it) }
+                            val currentStudentTz = studentTimeZoneId
+                            if (!currentStudentTz.isNullOrBlank() &&
+                                currentStudentTz != TimeZoneCatalog.IST_ZONE.id &&
+                                currentStudentTz !in list
+                            ) {
+                                list.add(0, currentStudentTz)
+                            }
+                            list
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            FilterChip(
+                                selected = studentTimeZoneId.isNullOrBlank(),
+                                onClick = { studentTimeZoneId = null },
+                                label = { Text("All Dashboard") },
+                                modifier = Modifier.testTag("student_tz_none_chip")
                             )
-                            TimePickerTile(
-                                modifier = Modifier.weight(1f),
-                                label = "End (IST)",
-                                minuteOfDay = endMinuteIst,
-                                onClick = { showEndTimePicker = true }
-                            )
+                            quickZones.forEach { tzId ->
+                                val opt = TimeZoneCatalog.optionFor(tzId)
+                                val abbrev = TimeZoneCatalog.seasonalAbbreviationForDate(tzId, previewDate, startMinuteIst)
+                                FilterChip(
+                                    selected = studentTimeZoneId == tzId,
+                                    onClick = { studentTimeZoneId = tzId },
+                                    label = { Text("${opt.shortCode} ($abbrev)") },
+                                    modifier = Modifier.testTag("student_tz_chip_${opt.shortCode.lowercase()}")
+                                )
+                            }
                         }
 
-                        // Live Multi-Timezone Conversion Preview
-                        if (endMinuteIst > startMinuteIst && activeZones.size > 1) {
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = palette.background,
-                                border = BorderStroke(1.dp, palette.border)
-                            ) {
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(10.dp),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                        // Live Conversion Preview: Highlight IST + Student TZ if selected, else dashboard zones
+                        if (endMinuteIst > startMinuteIst) {
+                            val chosenStudentTz = studentTimeZoneId?.takeIf { it.isNotBlank() && it != TimeZoneCatalog.IST_ZONE.id }
+                            if (chosenStudentTz != null) {
+                                val istConv = TimeZoneCatalog.convertIstIntervalToZone(
+                                    istDate = previewDate,
+                                    startMinuteIst = startMinuteIst,
+                                    endMinuteIst = endMinuteIst,
+                                    targetZoneIdStr = TimeZoneCatalog.IST_ZONE.id
+                                )
+                                val studentConv = TimeZoneCatalog.convertIstIntervalToZone(
+                                    istDate = previewDate,
+                                    startMinuteIst = startMinuteIst,
+                                    endMinuteIst = endMinuteIst,
+                                    targetZoneIdStr = chosenStudentTz
+                                )
+                                val shift = if (studentConv.dayShiftLabel.isNotEmpty()) " (${studentConv.dayShiftLabel})" else ""
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = palette.accentSoft,
+                                    border = BorderStroke(1.dp, palette.accentBorder)
                                 ) {
-                                    Text(
-                                        text = "CONVERTED FOR ${TimeZoneCatalog.formatShortDate(previewDate).uppercase()}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = palette.inkMuted
-                                    )
-                                    activeZones.drop(1).forEach { tzId ->
-                                        val converted = TimeZoneCatalog.convertIstIntervalToZone(
-                                            istDate = previewDate,
-                                            startMinuteIst = startMinuteIst,
-                                            endMinuteIst = endMinuteIst,
-                                            targetZoneIdStr = tzId
-                                        )
-                                        val shift = if (converted.dayShiftLabel.isNotEmpty()) {
-                                            " (${converted.dayShiftLabel})"
-                                        } else {
-                                            ""
-                                        }
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
                                         Text(
-                                            text = "${converted.shortCode}: ${converted.rangeWithAbbrev}$shift",
-                                            fontFamily = MonoFontFamily,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = palette.inkSecondary
+                                            text = "BLOCK DISPLAY · ${TimeZoneCatalog.formatShortDate(previewDate).uppercase()}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = palette.accentDark
                                         )
+                                        Text(
+                                            text = "IST: ${istConv.rangeWithAbbrev}",
+                                            fontFamily = MonoFontFamily,
+                                            fontWeight = FontWeight.SemiBold,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = palette.ink
+                                        )
+                                        Text(
+                                            text = "Student (${studentConv.shortCode}): ${studentConv.rangeWithAbbrev}$shift",
+                                            fontFamily = MonoFontFamily,
+                                            fontWeight = FontWeight.SemiBold,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = palette.accentDark
+                                        )
+                                    }
+                                }
+                            } else if (activeZones.size > 1) {
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = palette.background,
+                                    border = BorderStroke(1.dp, palette.border)
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Text(
+                                            text = "CONVERTED FOR ${TimeZoneCatalog.formatShortDate(previewDate).uppercase()}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = palette.inkMuted
+                                        )
+                                        activeZones.drop(1).forEach { tzId ->
+                                            val converted = TimeZoneCatalog.convertIstIntervalToZone(
+                                                istDate = previewDate,
+                                                startMinuteIst = startMinuteIst,
+                                                endMinuteIst = endMinuteIst,
+                                                targetZoneIdStr = tzId
+                                            )
+                                            val shift = if (converted.dayShiftLabel.isNotEmpty()) {
+                                                " (${converted.dayShiftLabel})"
+                                            } else {
+                                                ""
+                                            }
+                                            Text(
+                                                text = "${converted.shortCode}: ${converted.rangeWithAbbrev}$shift",
+                                                fontFamily = MonoFontFamily,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = palette.inkSecondary
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -586,7 +824,7 @@ fun BlockEditorDialog(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (isEditing) {
+                    if (isEditing && !isReadOnlySynced) {
                         TextButton(
                             onClick = { showDeleteConfirm = true },
                             enabled = !isSaving,
@@ -603,7 +841,7 @@ fun BlockEditorDialog(
                         }
                     } else {
                         OutlinedButton(onClick = onDismiss, enabled = !isSaving) {
-                            Text("Cancel")
+                            Text(if (isReadOnlySynced) "Close" else "Cancel")
                         }
                     }
 
@@ -728,29 +966,28 @@ fun BlockEditorDialog(
     }
 
     if (showStartTimePicker) {
-        MinuteOfDayPickerDialog(
+        ClockTimePickerDialog(
             title = "Start Time (IST)",
             currentMinute = startMinuteIst,
             allowMidnightEnd = false,
+            helperNote = "End time auto-sets to 1 hour after start (e.g. 7:00 AM → 8:00 AM).",
             onDismiss = { showStartTimePicker = false },
             onSelect = { picked ->
-                startMinuteIst = picked
-                if (endMinuteIst <= picked) {
-                    endMinuteIst = (picked + 60).coerceAtMost(1440)
-                }
+                startMinuteIst = picked.coerceIn(0, 1439)
+                endMinuteIst = (picked + 60).coerceAtMost(1440)
                 showStartTimePicker = false
             }
         )
     }
 
     if (showEndTimePicker) {
-        MinuteOfDayPickerDialog(
+        ClockTimePickerDialog(
             title = "End Time (IST)",
             currentMinute = endMinuteIst,
             allowMidnightEnd = true,
             onDismiss = { showEndTimePicker = false },
             onSelect = { picked ->
-                endMinuteIst = picked
+                endMinuteIst = picked.coerceIn(1, 1440)
                 showEndTimePicker = false
             }
         )
@@ -768,7 +1005,19 @@ fun BlockEditorDialog(
         )
     }
 
-    if (showDeleteConfirm && existing != null) {
+    if (showStudentTzSearch) {
+        StudentTimeZoneSearchDialog(
+            previewDate = previewDate,
+            startMinuteIst = startMinuteIst,
+            onDismiss = { showStudentTzSearch = false },
+            onSelect = { tzId ->
+                studentTimeZoneId = tzId
+                showStudentTzSearch = false
+            }
+        )
+    }
+
+    if (showDeleteConfirm && existing != null && existing.isManualBlock) {
         AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
             title = { Text("Remove Blocked Session?") },
@@ -792,7 +1041,96 @@ fun BlockEditorDialog(
 }
 
 @Composable
-private fun DateStepperRow(
+private fun StudentTimeZoneSearchDialog(
+    previewDate: LocalDate,
+    startMinuteIst: Int,
+    onDismiss: () -> Unit,
+    onSelect: (String) -> Unit
+) {
+    val palette = LocalTutorPalette.current
+    var query by remember { mutableStateOf("") }
+    val results = remember(query) {
+        val usMatches = TimeZoneCatalog.BUILT_IN_US_ZONES.filter {
+            query.isBlank() ||
+                it.displayName.contains(query.trim(), ignoreCase = true) ||
+                it.zoneId.contains(query.trim(), ignoreCase = true) ||
+                it.shortCode.contains(query.trim(), ignoreCase = true)
+        }
+        val intlMatches = TimeZoneCatalog.searchInternationalZones(query)
+        usMatches + intlMatches
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Select Student Time Zone") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { if (it.length <= 50) query = it },
+                    placeholder = { Text("Search city or country (e.g. London, Dubai, Sydney)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 300.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    results.take(35).forEach { opt ->
+                        val abbrev = TimeZoneCatalog.seasonalAbbreviationForDate(
+                            opt.zoneId,
+                            previewDate,
+                            startMinuteIst
+                        )
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = { onSelect(opt.zoneId) },
+                            shape = RoundedCornerShape(10.dp),
+                            color = palette.background,
+                            border = BorderStroke(1.dp, palette.border)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = opt.displayName,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = palette.ink
+                                    )
+                                    Text(
+                                        text = opt.regionSubtitle,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.inkMuted
+                                    )
+                                }
+                                Text(
+                                    text = abbrev,
+                                    fontFamily = MonoFontFamily,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = palette.accentDark
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Close") }
+        }
+    )
+}
+
+@Composable
+internal fun DateStepperRow(
     label: String,
     date: LocalDate,
     onChange: (LocalDate) -> Unit

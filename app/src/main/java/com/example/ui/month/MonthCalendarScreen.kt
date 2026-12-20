@@ -6,11 +6,13 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -27,8 +29,12 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CalendarToday
+import androidx.compose.material.icons.rounded.Cancel
 import androidx.compose.material.icons.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Repeat
+import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Card
@@ -47,6 +53,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -66,6 +73,7 @@ import com.example.domain.TimelineEntry
 import com.example.model.RecurrenceType
 import com.example.model.ScheduleBlock
 import com.example.model.ScheduleSource
+import com.example.ui.components.MandanaPageBackground
 import com.example.ui.components.MandanaStampStrip
 import com.example.ui.theme.LocalTutorPalette
 import com.example.ui.theme.MonoFontFamily
@@ -81,14 +89,19 @@ import java.util.Locale
 @Composable
 fun MonthCalendarScreen(
     data: TutorWorkspaceData,
+    isPullRefreshing: Boolean = false,
     snackbarHostState: SnackbarHostState,
     onSelectDate: (LocalDate) -> Unit,
     onShiftMonth: (Long) -> Unit,
     onJumpToToday: () -> Unit,
     onOpenDayViewForSelectedDate: () -> Unit,
+    onOpenSearch: () -> Unit,
     onOpenShareAvailability: () -> Unit,
+    onPullToRefresh: () -> Unit = {},
     onAddBlock: () -> Unit,
-    onTapBlock: (ScheduleBlock) -> Unit
+    onTapBlock: (ScheduleBlock) -> Unit,
+    onRescheduleBlock: (ScheduleBlock, LocalDate) -> Unit = { _, _ -> },
+    onCancelBlock: (ScheduleBlock, LocalDate) -> Unit = { _, _ -> }
 ) {
     val palette = LocalTutorPalette.current
     val todayIst = remember { LocalDate.now(TimeZoneCatalog.IST_ZONE) }
@@ -102,21 +115,42 @@ fun MonthCalendarScreen(
         buildMonthCalendarGrid(data.visibleMonth)
     }
 
-    val dayMetaByDate = remember(data.visibleMonth, data.blocks, data.settings) {
-        val map = mutableMapOf<LocalDate, MonthDaySummary>()
+    // Pre-index single blocks by dateIso for O(1) lookup per day in month (fast scrolling/switching)
+    val dayMetaByDate = remember(data.visibleMonth, data.blocks, data.settings, sourcesById) {
+        val singlesByDateIso = HashMap<String, MutableList<ScheduleBlock>>()
+        val weeklyBlocks = ArrayList<ScheduleBlock>()
+        for (blk in data.blocks) {
+            if (blk.recurrenceType == RecurrenceType.WEEKLY) {
+                weeklyBlocks.add(blk)
+            } else {
+                val iso = blk.dateIso ?: continue
+                singlesByDateIso.getOrPut(iso) { ArrayList() }.add(blk)
+            }
+        }
+        val map = HashMap<LocalDate, MonthDaySummary>(31)
         val daysInMonth = data.visibleMonth.lengthOfMonth()
         for (d in 1..daysInMonth) {
             val date = data.visibleMonth.atDay(d)
-            val blocksOnDay = data.blocks.filter { AvailabilityEngine.occursOnDate(it, date) }
+            val dateIso = date.toString()
+            val singles = singlesByDateIso[dateIso]
+            val blocksOnDay = ArrayList<ScheduleBlock>((singles?.size ?: 0) + weeklyBlocks.size)
+            if (singles != null) blocksOnDay.addAll(singles)
+            for (wb in weeklyBlocks) {
+                if (AvailabilityEngine.occursOnDate(wb, date)) {
+                    blocksOnDay.add(wb)
+                }
+            }
             val freeSlots = AvailabilityEngine.computeFreeIntervals(date, data.settings, blocksOnDay)
             val dotColors = blocksOnDay
                 .map { blk -> sourcesById[blk.sourceId]?.colorHex ?: "#2563EB" }
                 .distinct()
                 .take(3)
+            val clashCount = AvailabilityEngine.computeClashPairs(blocksOnDay).size
             map[date] = MonthDaySummary(
                 blockedCount = blocksOnDay.size,
                 hasOpenSlots = freeSlots.isNotEmpty(),
-                dotHexColors = dotColors
+                dotHexColors = dotColors,
+                clashCount = clashCount
             )
         }
         map
@@ -153,6 +187,16 @@ fun MonthCalendarScreen(
                         }
                     },
                     actions = {
+                        IconButton(
+                            onClick = onOpenSearch,
+                            modifier = Modifier.testTag("month_open_search_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Search,
+                                contentDescription = stringResource(R.string.cd_search),
+                                tint = palette.ink
+                            )
+                        }
                         // Identical position & visual styling as Day screen Share Availability button
                         Surface(
                             onClick = onOpenShareAvailability,
@@ -216,13 +260,19 @@ fun MonthCalendarScreen(
                 .padding(innerPadding),
             contentAlignment = Alignment.TopCenter
         ) {
-            LazyColumn(
+            MandanaPageBackground(modifier = Modifier.fillMaxSize())
+            PullToRefreshBox(
+                isRefreshing = isPullRefreshing,
+                onRefresh = onPullToRefresh,
                 modifier = Modifier
                     .fillMaxSize()
-                    .widthIn(max = 880.dp),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 96.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                    .widthIn(max = 880.dp)
             ) {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 96.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
                 // Full Month Calendar Card
                 item(key = "month_grid_card") {
                     Card(
@@ -366,9 +416,23 @@ fun MonthCalendarScreen(
                                         )
                                         Spacer(modifier = Modifier.width(5.dp))
                                         Text(
-                                            text = "Open slots",
+                                            text = "Open",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = palette.inkMuted
+                                        )
+                                    }
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(7.dp)
+                                                .clip(CircleShape)
+                                                .background(palette.conflict)
+                                        )
+                                        Spacer(modifier = Modifier.width(5.dp))
+                                        Text(
+                                            text = "Clash",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = palette.conflict
                                         )
                                     }
                                 }
@@ -443,6 +507,50 @@ fun MonthCalendarScreen(
                     }
                 }
 
+                // Selected Day Clash Alert Banner (when overlapping sessions exist on this date)
+                if (data.daySchedule.clashPairs.isNotEmpty()) {
+                    item(key = "month_clash_banner") {
+                        Card(
+                            shape = RoundedCornerShape(16.dp),
+                            colors = CardDefaults.cardColors(containerColor = palette.conflictSoft),
+                            border = BorderStroke(1.5.dp, palette.conflict),
+                            modifier = Modifier.testTag("month_clash_alert_banner")
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.WarningAmber,
+                                        contentDescription = "Timing clash",
+                                        tint = palette.conflict,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = "${data.daySchedule.clashPairs.size} Timing Clash${if (data.daySchedule.clashPairs.size > 1) "es" else ""} Highlighted",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = palette.conflict
+                                    )
+                                }
+                                data.daySchedule.clashPairs.forEach { pair ->
+                                    Text(
+                                        text = "• \"${pair.first.title}\" ↔ \"${pair.second.title}\" (${TimeZoneCatalog.formatMinutesOfDay(pair.overlapStartMinuteIst)}–${TimeZoneCatalog.formatMinutesOfDay(pair.overlapEndMinuteIst)} IST)",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.ink
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Selected Day Blocked Events List
                 if (selectedDayBlocks.isEmpty()) {
                     item(key = "month_no_blocks") {
@@ -490,9 +598,12 @@ fun MonthCalendarScreen(
                     ) { item ->
                         MonthDayBlockRow(
                             item = item,
-                            onClick = { onTapBlock(item.block) }
+                            onClick = { onTapBlock(item.block) },
+                            onReschedule = { onRescheduleBlock(item.block, data.selectedDateIst) },
+                            onCancel = { onCancelBlock(item.block, data.selectedDateIst) }
                         )
                     }
+                }
                 }
             }
         }
@@ -502,7 +613,8 @@ fun MonthCalendarScreen(
 private data class MonthDaySummary(
     val blockedCount: Int,
     val hasOpenSlots: Boolean,
-    val dotHexColors: List<String>
+    val dotHexColors: List<String>,
+    val clashCount: Int = 0
 )
 
 @Composable
@@ -515,18 +627,24 @@ private fun MonthDateCell(
     onClick: () -> Unit
 ) {
     val palette = LocalTutorPalette.current
+    val hasClash = (summary?.clashCount ?: 0) > 0
     val bgColor = when {
+        isSelected && hasClash -> palette.conflict
         isSelected -> palette.accent
+        hasClash -> palette.conflictSoft
         isToday -> palette.accentSoft
         else -> palette.background
     }
     val borderColor = when {
+        isSelected && hasClash -> palette.conflict
         isSelected -> palette.accent
+        hasClash -> palette.conflict
         isToday -> palette.accentBorder
         else -> palette.border.copy(alpha = 0.7f)
     }
     val textColor = when {
-        isSelected -> if (palette.isDark) Color(0xFF0B1120) else Color.White
+        isSelected -> if (palette.isDark && !hasClash) Color(0xFF0B1120) else Color.White
+        hasClash -> palette.conflict
         isToday -> palette.accentDark
         else -> palette.ink
     }
@@ -538,7 +656,7 @@ private fun MonthDateCell(
         onClick = onClick,
         shape = RoundedCornerShape(12.dp),
         color = bgColor,
-        border = BorderStroke(1.dp, borderColor)
+        border = BorderStroke(if (hasClash) 1.5.dp else 1.dp, borderColor)
     ) {
         Column(
             modifier = Modifier
@@ -547,12 +665,25 @@ private fun MonthDateCell(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween
         ) {
-            Text(
-                text = date.dayOfMonth.toString(),
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = if (isSelected || isToday) FontWeight.Bold else FontWeight.Medium,
-                color = textColor
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = date.dayOfMonth.toString(),
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = if (isSelected || isToday || hasClash) FontWeight.Bold else FontWeight.Medium,
+                    color = textColor
+                )
+                if (hasClash) {
+                    Icon(
+                        imageVector = Icons.Rounded.WarningAmber,
+                        contentDescription = "Clash on $date",
+                        tint = if (isSelected) Color.White else palette.conflict,
+                        modifier = Modifier.size(10.dp)
+                    )
+                }
+            }
 
             // Colored dots for blocked sources + open indicator dot
             Row(
@@ -584,9 +715,17 @@ private fun MonthDateCell(
                 }
             }
 
-            // Tiny blocked count pill if 2+ sessions
+            // Clash indicator or blocked count pill
             val count = summary?.blockedCount ?: 0
-            if (count > 0) {
+            if (hasClash) {
+                Text(
+                    text = "!${summary?.clashCount}",
+                    fontFamily = MonoFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (isSelected) Color.White else palette.conflict
+                )
+            } else if (count > 0) {
                 Text(
                     text = "${count}b",
                     fontFamily = MonoFontFamily,
@@ -603,12 +742,15 @@ private fun MonthDateCell(
 @Composable
 private fun MonthDayBlockRow(
     item: TimelineEntry.BlockItem,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onReschedule: () -> Unit,
+    onCancel: () -> Unit
 ) {
     val palette = LocalTutorPalette.current
     val sourceColor = parseHexColor(item.source?.colorHex ?: "#2563EB", palette.accent)
     val primaryRange = item.zoneIntervals.firstOrNull()?.rangeWithAbbrev
         ?: "${TimeZoneCatalog.formatMinutesOfDay(item.startMinuteIst)}–${TimeZoneCatalog.formatMinutesOfDay(item.endMinuteIst)} IST"
+    val studentZone = item.studentZoneInterval
 
     Card(
         modifier = Modifier
@@ -624,13 +766,14 @@ private fun MonthDayBlockRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .height(IntrinsicSize.Min)
                 .padding(14.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Box(
                 modifier = Modifier
                     .width(4.dp)
-                    .height(42.dp)
+                    .fillMaxHeight()
                     .clip(RoundedCornerShape(4.dp))
                     .background(sourceColor)
             )
@@ -693,6 +836,95 @@ private fun MonthDayBlockRow(
                     style = MaterialTheme.typography.bodySmall,
                     color = palette.inkSecondary
                 )
+
+                if (studentZone != null) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    val shift = if (studentZone.dayShiftLabel.isNotEmpty()) " (${studentZone.dayShiftLabel})" else ""
+                    Surface(
+                        shape = RoundedCornerShape(7.dp),
+                        color = palette.accentSoft,
+                        border = BorderStroke(1.dp, palette.accentBorder)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Public,
+                                contentDescription = "Student time zone",
+                                tint = palette.accentDark,
+                                modifier = Modifier.size(11.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "${studentZone.shortCode}: ${studentZone.rangeWithAbbrev}$shift",
+                                fontFamily = MonoFontFamily,
+                                fontWeight = FontWeight.SemiBold,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.accentDark
+                            )
+                        }
+                    }
+                }
+
+                // Reschedule & Cancel strictly for manually blocked classes
+                if (item.block.isManualBlock) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Surface(
+                            onClick = onReschedule,
+                            shape = RoundedCornerShape(8.dp),
+                            color = palette.background,
+                            border = BorderStroke(1.dp, palette.borderStrong),
+                            modifier = Modifier.testTag("month_reschedule_${item.block.id}")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Schedule,
+                                    contentDescription = "Reschedule",
+                                    tint = palette.accentDark,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "Reschedule",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Medium,
+                                    color = palette.ink
+                                )
+                            }
+                        }
+                        Surface(
+                            onClick = onCancel,
+                            shape = RoundedCornerShape(8.dp),
+                            color = palette.danger.copy(alpha = 0.08f),
+                            border = BorderStroke(1.dp, palette.danger.copy(alpha = 0.35f)),
+                            modifier = Modifier.testTag("month_cancel_${item.block.id}")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Cancel,
+                                    contentDescription = "Cancel",
+                                    tint = palette.danger,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "Cancel",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Medium,
+                                    color = palette.danger
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
     }

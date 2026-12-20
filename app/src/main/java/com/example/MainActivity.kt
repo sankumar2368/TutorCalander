@@ -1,8 +1,10 @@
 package com.example
 
+import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -20,7 +22,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.CalendarMonth
+import androidx.compose.material.icons.rounded.CalendarViewWeek
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Today
 import androidx.compose.material3.Button
@@ -35,12 +39,14 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -51,6 +57,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -59,24 +66,33 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.data.TutorCalendarRepository
+import com.example.domain.TimeZoneCatalog
 import com.example.model.AppThemeId
+import com.example.notifications.FirstClassAlarmManager
 import com.example.notifications.ReminderScheduler
 import com.example.sync.CalendarAuthOutcome
+import com.example.sync.CalendarBackgroundSyncScheduler
 import com.example.sync.GoogleCalendarAuthHelper
 import com.example.ui.auth.AuthScreen
 import com.example.ui.auth.signOutUser
 import com.example.ui.blocks.BlockEditorDialog
+import com.example.ui.blocks.CancelBlockDialog
+import com.example.ui.blocks.RescheduleBlockDialog
 import com.example.ui.dashboard.DashboardScreen
 import com.example.ui.month.MonthCalendarScreen
+import com.example.ui.search.SearchScheduleScreen
 import com.example.ui.settings.CompanyTagPickerDialog
 import com.example.ui.settings.SettingsScreen
 import com.example.ui.share.ShareAvailabilityScreen
+import com.example.ui.stats.StatsScreen
 import com.example.ui.theme.LocalTutorPalette
 import com.example.ui.theme.TutorCalendarTheme
 import com.example.ui.tutorial.OnboardingTutorialDialog
+import com.example.ui.week.WeekCalendarGridScreen
 import com.example.viewmodel.AppTab
 import com.example.viewmodel.TutorCalendarViewModel
 import com.example.viewmodel.TutorUiState
+import java.time.LocalDate
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
@@ -158,16 +174,44 @@ private fun AuthenticatedTutorApp(
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val activeTab by viewModel.activeTab.collectAsStateWithLifecycle()
     val showShareAvailability by viewModel.showShareAvailability.collectAsStateWithLifecycle()
+    val showSearch by viewModel.showSearch.collectAsStateWithLifecycle()
     val showTutorialOverlay by viewModel.showTutorialOverlay.collectAsStateWithLifecycle()
     val editorState by viewModel.blockEditor.collectAsStateWithLifecycle()
+    val rescheduleDialogState by viewModel.rescheduleDialog.collectAsStateWithLifecycle()
+    val cancelDialogState by viewModel.cancelDialog.collectAsStateWithLifecycle()
     val isSaving by viewModel.isSaving.collectAsStateWithLifecycle()
     val isSyncingCalendar by viewModel.isSyncingCalendar.collectAsStateWithLifecycle()
+    val isPullRefreshing by viewModel.isPullRefreshing.collectAsStateWithLifecycle()
     val isGoogleCalendarAuthorized by viewModel.isGoogleCalendarAuthorized.collectAsStateWithLifecycle()
     val nowInstant by viewModel.currentInstant.collectAsStateWithLifecycle()
 
     // Company Tag prompt state whenever connecting Google Calendar
     var showGoogleConnectTagPicker by remember { mutableStateOf(false) }
     var pendingGoogleTagId by remember { mutableStateOf<String?>(null) }
+    var askedNotificationPermissionOnce by rememberSaveable(currentUserId) { mutableStateOf(false) }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            val data = (uiState as? TutorUiState.Ready)?.data
+            if (data != null) {
+                ReminderScheduler.scheduleUpcomingReminders(
+                    context = context,
+                    settings = data.settings,
+                    blocks = data.blocks,
+                    sourcesById = data.sources.associateBy { it.id }
+                )
+                FirstClassAlarmManager.scheduleNextFirstClassAlarm(
+                    context = context,
+                    settings = data.settings,
+                    blocks = data.blocks,
+                    sourcesById = data.sources.associateBy { it.id }
+                )
+            }
+            viewModel.notifyMessage("Push reminders enabled!")
+        }
+    }
 
     val activeThemeId = (uiState as? TutorUiState.Ready)?.data?.settings?.themeId ?: AppThemeId.DAYLIGHT_STUDIO
 
@@ -237,7 +281,76 @@ private fun AuthenticatedTutorApp(
     val readyData = (uiState as? TutorUiState.Ready)?.data
     val googleSyncEnabled = readyData?.settings?.googleCalendarSyncEnabled == true
     val autoRefreshEnabled = readyData?.settings?.autoRefreshEnabled == true
+    val reminderEnabled = readyData?.settings?.reminderEnabled == true
     val hasActiveLinks = readyData?.settings?.effectiveCalendarLinks()?.any { it.enabled } == true
+
+    // Automatically request POST_NOTIFICATIONS once on Android 13+ so push reminders work out of the box
+    LaunchedEffect(currentUserId, reminderEnabled) {
+        if (reminderEnabled &&
+            !askedNotificationPermissionOnce &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !ReminderScheduler.hasNotificationPermission(context)
+        ) {
+            askedNotificationPermissionOnce = true
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    // Ensure periodic 15-minute background sync is registered whenever signed in
+    LaunchedEffect(currentUserId) {
+        CalendarBackgroundSyncScheduler.schedulePeriodicSync(context)
+    }
+
+    val triggerPullToRefresh: () -> Unit = {
+        scope.launch {
+            val silentToken = if (googleSyncEnabled && !isGoogleCalendarAuthorized) {
+                GoogleCalendarAuthHelper.tryGetSilentAccessToken(context)
+            } else {
+                null
+            }
+            viewModel.pullToRefresh(silentGoogleToken = silentToken)
+        }
+    }
+
+    // Refresh clocks, linked calendars, and exact reminders on resume; keep background sync armed on stop
+    DisposableEffect(lifecycleOwner, currentUserId, googleSyncEnabled) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    viewModel.refreshNowInstant()
+                    scope.launch {
+                        val silentToken = if (googleSyncEnabled) {
+                            GoogleCalendarAuthHelper.tryGetSilentAccessToken(context)
+                        } else {
+                            null
+                        }
+                        viewModel.refreshOnAppResume(silentGoogleToken = silentToken)
+                        val snapshot = (viewModel.uiState.value as? TutorUiState.Ready)?.data
+                        if (snapshot != null) {
+                            ReminderScheduler.scheduleUpcomingReminders(
+                                context = context,
+                                settings = snapshot.settings,
+                                blocks = snapshot.blocks,
+                                sourcesById = snapshot.sources.associateBy { it.id }
+                            )
+                            FirstClassAlarmManager.scheduleNextFirstClassAlarm(
+                                context = context,
+                                settings = snapshot.settings,
+                                blocks = snapshot.blocks,
+                                sourcesById = snapshot.sources.associateBy { it.id }
+                            )
+                        }
+                    }
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    CalendarBackgroundSyncScheduler.schedulePeriodicSync(context)
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     // Attempt silent Google token refresh on launch if previously linked
     LaunchedEffect(currentUserId, googleSyncEnabled) {
@@ -249,7 +362,7 @@ private fun AuthenticatedTutorApp(
         }
     }
 
-    // Battery-conscious 30-second foreground-only auto-refresh (0% background drain)
+    // Fast, completely silent real-time foreground refresh (every 10s while resumed, zero popup flashes)
     LaunchedEffect(
         lifecycleOwner,
         currentUserId,
@@ -258,29 +371,39 @@ private fun AuthenticatedTutorApp(
         hasActiveLinks
     ) {
         if (autoRefreshEnabled && (isGoogleCalendarAuthorized || hasActiveLinks)) {
-            lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
                 while (true) {
-                    delay(30_000L)
+                    delay(10_000L)
                     viewModel.syncAllCalendars(silent = true)
                 }
             }
         }
     }
 
-    // Keep lightweight 24-hour heads-up reminders synced whenever schedule or reminder settings change
+    // Keep exact heads-up reminders & automatic first-class alarm synced whenever schedule or settings change
     LaunchedEffect(
         readyData?.settings?.reminderEnabled,
         readyData?.settings?.reminderMinutesBefore,
         readyData?.settings?.reminderToneUri,
+        readyData?.settings?.alarmEnabled,
+        readyData?.settings?.alarmMinutesBefore,
+        readyData?.settings?.alarmToneUri,
         readyData?.blocks,
         readyData?.sources
     ) {
         if (readyData != null) {
+            val sourcesMap = readyData.sources.associateBy { it.id }
             ReminderScheduler.scheduleUpcomingReminders(
                 context = context,
                 settings = readyData.settings,
                 blocks = readyData.blocks,
-                sourcesById = readyData.sources.associateBy { it.id }
+                sourcesById = sourcesMap
+            )
+            FirstClassAlarmManager.scheduleNextFirstClassAlarm(
+                context = context,
+                settings = readyData.settings,
+                blocks = readyData.blocks,
+                sourcesById = sourcesMap
             )
         }
     }
@@ -352,6 +475,9 @@ private fun AuthenticatedTutorApp(
 
             is TutorUiState.Ready -> {
                 val workspace = state.data
+                val todayIst = remember(nowInstant) {
+                    nowInstant.atZone(TimeZoneCatalog.IST_ZONE).toLocalDate()
+                }
 
                 if (showShareAvailability) {
                     ShareAvailabilityScreen(
@@ -361,6 +487,16 @@ private fun AuthenticatedTutorApp(
                         snackbarHostState = snackbarHostState,
                         onBack = viewModel::closeShareAvailability,
                         onCopiedMessage = viewModel::notifyMessage
+                    )
+                } else if (showSearch) {
+                    SearchScheduleScreen(
+                        settings = workspace.settings,
+                        sources = workspace.sources,
+                        blocks = workspace.blocks,
+                        todayIst = todayIst,
+                        onBack = viewModel::closeSearch,
+                        onEditBlock = viewModel::openEditBlockEditor,
+                        onJumpToDate = viewModel::jumpToDateInDayView
                     )
                 } else {
                     Scaffold(
@@ -374,6 +510,13 @@ private fun AuthenticatedTutorApp(
                                     tonalElevation = 0.dp,
                                     windowInsets = WindowInsets.navigationBars
                                 ) {
+                                    val navColors = NavigationBarItemDefaults.colors(
+                                        selectedIconColor = palette.accentDark,
+                                        selectedTextColor = palette.accentDark,
+                                        indicatorColor = palette.accentSoft,
+                                        unselectedIconColor = palette.inkMuted,
+                                        unselectedTextColor = palette.inkMuted
+                                    )
                                     NavigationBarItem(
                                         selected = activeTab == AppTab.DAY,
                                         onClick = { viewModel.selectTab(AppTab.DAY) },
@@ -384,14 +527,21 @@ private fun AuthenticatedTutorApp(
                                             )
                                         },
                                         label = { Text(stringResource(R.string.tab_day)) },
-                                        colors = NavigationBarItemDefaults.colors(
-                                            selectedIconColor = palette.accentDark,
-                                            selectedTextColor = palette.accentDark,
-                                            indicatorColor = palette.accentSoft,
-                                            unselectedIconColor = palette.inkMuted,
-                                            unselectedTextColor = palette.inkMuted
-                                        ),
+                                        colors = navColors,
                                         modifier = Modifier.testTag("nav_tab_day")
+                                    )
+                                    NavigationBarItem(
+                                        selected = activeTab == AppTab.WEEK_GRID,
+                                        onClick = { viewModel.selectTab(AppTab.WEEK_GRID) },
+                                        icon = {
+                                            Icon(
+                                                imageVector = Icons.Rounded.CalendarViewWeek,
+                                                contentDescription = stringResource(R.string.tab_week)
+                                            )
+                                        },
+                                        label = { Text(stringResource(R.string.tab_week)) },
+                                        colors = navColors,
+                                        modifier = Modifier.testTag("nav_tab_week")
                                     )
                                     NavigationBarItem(
                                         selected = activeTab == AppTab.MONTH,
@@ -403,14 +553,21 @@ private fun AuthenticatedTutorApp(
                                             )
                                         },
                                         label = { Text(stringResource(R.string.tab_month)) },
-                                        colors = NavigationBarItemDefaults.colors(
-                                            selectedIconColor = palette.accentDark,
-                                            selectedTextColor = palette.accentDark,
-                                            indicatorColor = palette.accentSoft,
-                                            unselectedIconColor = palette.inkMuted,
-                                            unselectedTextColor = palette.inkMuted
-                                        ),
+                                        colors = navColors,
                                         modifier = Modifier.testTag("nav_tab_month")
+                                    )
+                                    NavigationBarItem(
+                                        selected = activeTab == AppTab.STATS,
+                                        onClick = { viewModel.selectTab(AppTab.STATS) },
+                                        icon = {
+                                            Icon(
+                                                imageVector = Icons.Rounded.BarChart,
+                                                contentDescription = stringResource(R.string.tab_stats)
+                                            )
+                                        },
+                                        label = { Text(stringResource(R.string.tab_stats)) },
+                                        colors = navColors,
+                                        modifier = Modifier.testTag("nav_tab_stats")
                                     )
                                     NavigationBarItem(
                                         selected = activeTab == AppTab.SETTINGS,
@@ -422,13 +579,7 @@ private fun AuthenticatedTutorApp(
                                             )
                                         },
                                         label = { Text(stringResource(R.string.tab_settings)) },
-                                        colors = NavigationBarItemDefaults.colors(
-                                            selectedIconColor = palette.accentDark,
-                                            selectedTextColor = palette.accentDark,
-                                            indicatorColor = palette.accentSoft,
-                                            unselectedIconColor = palette.inkMuted,
-                                            unselectedTextColor = palette.inkMuted
-                                        ),
+                                        colors = navColors,
                                         modifier = Modifier.testTag("nav_tab_settings")
                                     )
                                 }
@@ -446,6 +597,7 @@ private fun AuthenticatedTutorApp(
                                         data = workspace,
                                         nowInstant = nowInstant,
                                         isSyncingCalendar = isSyncingCalendar,
+                                        isPullRefreshing = isPullRefreshing,
                                         isGoogleCalendarAuthorized = isGoogleCalendarAuthorized,
                                         snackbarHostState = snackbarHostState,
                                         onSelectDate = viewModel::selectDate,
@@ -454,9 +606,11 @@ private fun AuthenticatedTutorApp(
                                         onViewModeChange = viewModel::setViewMode,
                                         onFilterChange = viewModel::setFilter,
                                         onOpenSettings = { viewModel.selectTab(AppTab.SETTINGS) },
+                                        onOpenSearch = viewModel::openSearch,
                                         onOpenShareAvailability = viewModel::openShareAvailability,
                                         onConnectOrSyncGoogleCalendar = requestGoogleCalendarConnectWithTag,
                                         onSyncAllCalendars = { viewModel.syncAllCalendars(silent = false) },
+                                        onPullToRefresh = triggerPullToRefresh,
                                         onAddBlock = { viewModel.openNewBlockEditor(dateIst = workspace.selectedDateIst) },
                                         onTapAvailableSlot = { startMin, endMin ->
                                             val suggestedEnd = (startMin + 60).coerceAtMost(endMin)
@@ -466,21 +620,66 @@ private fun AuthenticatedTutorApp(
                                                 endMinuteIst = suggestedEnd
                                             )
                                         },
-                                        onTapBlock = viewModel::openEditBlockEditor
+                                        onTapBlock = viewModel::openEditBlockEditor,
+                                        onRescheduleBlock = viewModel::openRescheduleDialog,
+                                        onCancelBlock = viewModel::openCancelDialog
+                                    )
+                                }
+
+                                AppTab.WEEK_GRID -> {
+                                    WeekCalendarGridScreen(
+                                        data = workspace,
+                                        nowInstant = nowInstant,
+                                        isPullRefreshing = isPullRefreshing,
+                                        snackbarHostState = snackbarHostState,
+                                        onSelectDate = viewModel::selectDate,
+                                        onShiftWeek = viewModel::shiftWeek,
+                                        onJumpToToday = viewModel::jumpToToday,
+                                        onSwitchToMonth = { viewModel.selectTab(AppTab.MONTH) },
+                                        onOpenSearch = viewModel::openSearch,
+                                        onOpenShareAvailability = viewModel::openShareAvailability,
+                                        onPullToRefresh = triggerPullToRefresh,
+                                        onAddBlock = { viewModel.openNewBlockEditor(dateIst = workspace.selectedDateIst) },
+                                        onTapEmptySlot = { date, startMin, endMin ->
+                                            viewModel.openNewBlockEditor(
+                                                dateIst = date,
+                                                startMinuteIst = startMin,
+                                                endMinuteIst = endMin
+                                            )
+                                        },
+                                        onTapBlock = viewModel::openEditBlockEditor,
+                                        onRescheduleBlock = viewModel::openRescheduleDialog,
+                                        onCancelBlock = viewModel::openCancelDialog
                                     )
                                 }
 
                                 AppTab.MONTH -> {
                                     MonthCalendarScreen(
                                         data = workspace,
+                                        isPullRefreshing = isPullRefreshing,
                                         snackbarHostState = snackbarHostState,
                                         onSelectDate = viewModel::selectDate,
                                         onShiftMonth = viewModel::shiftMonth,
                                         onJumpToToday = viewModel::jumpToToday,
                                         onOpenDayViewForSelectedDate = { viewModel.selectTab(AppTab.DAY) },
+                                        onOpenSearch = viewModel::openSearch,
                                         onOpenShareAvailability = viewModel::openShareAvailability,
+                                        onPullToRefresh = triggerPullToRefresh,
                                         onAddBlock = { viewModel.openNewBlockEditor(dateIst = workspace.selectedDateIst) },
-                                        onTapBlock = viewModel::openEditBlockEditor
+                                        onTapBlock = viewModel::openEditBlockEditor,
+                                        onRescheduleBlock = viewModel::openRescheduleDialog,
+                                        onCancelBlock = viewModel::openCancelDialog
+                                    )
+                                }
+
+                                AppTab.STATS -> {
+                                    StatsScreen(
+                                        settings = workspace.settings,
+                                        sources = workspace.sources,
+                                        blocks = workspace.blocks,
+                                        todayIst = todayIst,
+                                        onOpenSearch = viewModel::openSearch,
+                                        onOpenShare = viewModel::openShareAvailability
                                     )
                                 }
 
@@ -488,6 +687,7 @@ private fun AuthenticatedTutorApp(
                                     SettingsScreen(
                                         settings = workspace.settings,
                                         sources = workspace.sources,
+                                        blocks = workspace.blocks,
                                         nowInstant = nowInstant,
                                         userEmail = userEmail,
                                         userDisplayName = userDisplayName,
@@ -498,6 +698,7 @@ private fun AuthenticatedTutorApp(
                                         onSaveSettings = { updated -> viewModel.saveSettings(updated) },
                                         onSelectTheme = viewModel::selectTheme,
                                         onUpdateReminderSettings = viewModel::updateReminderSettings,
+                                        onUpdateAlarmSettings = viewModel::updateAlarmSettings,
                                         onToggleAutoRefresh = viewModel::setAutoRefreshEnabled,
                                         onConnectOrSyncGoogleCalendar = requestGoogleCalendarConnectWithTag,
                                         onDisconnectGoogleCalendar = viewModel::disconnectGoogleCalendar,
@@ -514,7 +715,13 @@ private fun AuthenticatedTutorApp(
                                         onDeleteSource = viewModel::deleteSource,
                                         onOpenTutorial = viewModel::openTutorial,
                                         onNotify = viewModel::notifyMessage,
-                                        onSignOut = { signOutUser(credentialManager, scope) }
+                                        onSignOut = {
+                                            CalendarBackgroundSyncScheduler.cancelBackgroundSync(context)
+                                            ReminderScheduler.cancelAllScheduledReminders(context)
+                                            FirstClassAlarmManager.cancelFirstClassAlarm(context)
+                                            FirstClassAlarmManager.stopAlarmSound()
+                                            signOutUser(credentialManager, scope)
+                                        }
                                     )
                                 }
                             }
@@ -538,7 +745,7 @@ private fun AuthenticatedTutorApp(
                     )
                 }
 
-                // Add / Edit Blocked Session Dialog with Clash Guard
+                // Add / Edit Blocked Session Dialog with Clash Guard & Student Time Zone
                 val currentEditor = editorState
                 if (currentEditor != null) {
                     BlockEditorDialog(
@@ -554,6 +761,48 @@ private fun AuthenticatedTutorApp(
                         onDelete = viewModel::deleteBlock,
                         onQuickAddSource = { name, hex, order, onCreated ->
                             viewModel.addSource(name, hex, order, onCreated)
+                        },
+                        onRequestReschedule = viewModel::openRescheduleDialog,
+                        onRequestCancel = viewModel::openCancelDialog
+                    )
+                }
+
+                // Reschedule Dialog (Manual blocks only — single occurrence or whole upcoming series)
+                val activeReschedule = rescheduleDialogState
+                if (activeReschedule != null) {
+                    RescheduleBlockDialog(
+                        state = activeReschedule,
+                        existingBlocks = workspace.blocks,
+                        sources = workspace.sources,
+                        isSaving = isSaving,
+                        onDismiss = viewModel::closeRescheduleDialog,
+                        onConfirm = { scopeChoice, newDate, newDays, newStart, newEnd ->
+                            viewModel.confirmReschedule(
+                                originalBlock = activeReschedule.block,
+                                occurrenceDateIst = activeReschedule.occurrenceDateIst,
+                                scope = scopeChoice,
+                                newDateIst = newDate,
+                                newDaysOfWeek = newDays,
+                                newStartMinuteIst = newStart,
+                                newEndMinuteIst = newEnd
+                            )
+                        }
+                    )
+                }
+
+                // Cancel Dialog (Manual blocks only — single occurrence or whole upcoming series)
+                val activeCancel = cancelDialogState
+                if (activeCancel != null) {
+                    CancelBlockDialog(
+                        state = activeCancel,
+                        isSaving = isSaving,
+                        onDismiss = viewModel::closeCancelDialog,
+                        onConfirm = { scopeChoice ->
+                            viewModel.confirmCancel(
+                                block = activeCancel.block,
+                                occurrenceDateIst = activeCancel.occurrenceDateIst,
+                                scope = scopeChoice
+                            )
                         }
                     )
                 }

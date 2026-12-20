@@ -7,10 +7,12 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -28,12 +30,15 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Cancel
 import androidx.compose.material.icons.rounded.CheckCircleOutline
 import androidx.compose.material.icons.rounded.EventBusy
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.ViewAgenda
@@ -60,6 +65,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -82,6 +88,7 @@ import com.example.model.ScheduleBlock
 import com.example.model.ScheduleSource
 import com.example.model.SyncOrigin
 import com.example.model.TutorSettings
+import com.example.ui.components.MandanaPageBackground
 import com.example.ui.components.MandanaStampStrip
 import com.example.ui.theme.LocalTutorPalette
 import com.example.ui.theme.MonoFontFamily
@@ -102,6 +109,7 @@ fun DashboardScreen(
     data: TutorWorkspaceData,
     nowInstant: Instant,
     isSyncingCalendar: Boolean,
+    isPullRefreshing: Boolean = false,
     isGoogleCalendarAuthorized: Boolean,
     snackbarHostState: SnackbarHostState,
     onSelectDate: (LocalDate) -> Unit,
@@ -110,12 +118,16 @@ fun DashboardScreen(
     onViewModeChange: (DashboardViewMode) -> Unit,
     onFilterChange: (ScheduleFilter) -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenSearch: () -> Unit,
     onOpenShareAvailability: () -> Unit,
     onConnectOrSyncGoogleCalendar: () -> Unit,
     onSyncAllCalendars: () -> Unit,
+    onPullToRefresh: () -> Unit = {},
     onAddBlock: () -> Unit,
     onTapAvailableSlot: (Int, Int) -> Unit,
-    onTapBlock: (ScheduleBlock) -> Unit
+    onTapBlock: (ScheduleBlock) -> Unit,
+    onRescheduleBlock: (ScheduleBlock, LocalDate) -> Unit = { _, _ -> },
+    onCancelBlock: (ScheduleBlock, LocalDate) -> Unit = { _, _ -> }
 ) {
     val palette = LocalTutorPalette.current
     val activeZoneIds = remember(data.settings) { data.settings.activeDashboardZoneIds() }
@@ -129,6 +141,9 @@ fun DashboardScreen(
             ScheduleFilter.All -> data.daySchedule.timelineEntries
             ScheduleFilter.AvailableOnly -> data.daySchedule.timelineEntries.filterIsInstance<TimelineEntry.AvailableSlot>()
             ScheduleFilter.BlockedOnly -> data.daySchedule.timelineEntries.filterIsInstance<TimelineEntry.BlockItem>()
+            ScheduleFilter.ClashesOnly -> data.daySchedule.timelineEntries.filter {
+                it is TimelineEntry.BlockItem && it.hasOverlap
+            }
             is ScheduleFilter.BySource -> data.daySchedule.timelineEntries.filter {
                 it is TimelineEntry.BlockItem && it.block.sourceId == f.sourceId
             }
@@ -162,6 +177,16 @@ fun DashboardScreen(
                         }
                     },
                     actions = {
+                        IconButton(
+                            onClick = onOpenSearch,
+                            modifier = Modifier.testTag("open_search_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Search,
+                                contentDescription = stringResource(R.string.cd_search),
+                                tint = palette.ink
+                            )
+                        }
                         // Exact same top-right Share Availability button position as MonthCalendarScreen
                         Surface(
                             onClick = onOpenShareAvailability,
@@ -225,12 +250,18 @@ fun DashboardScreen(
                 .padding(innerPadding),
             contentAlignment = Alignment.TopCenter
         ) {
-            LazyColumn(
+            MandanaPageBackground(modifier = Modifier.fillMaxSize())
+            PullToRefreshBox(
+                isRefreshing = isPullRefreshing,
+                onRefresh = onPullToRefresh,
                 modifier = Modifier
                     .fillMaxSize()
-                    .widthIn(max = 880.dp),
-                contentPadding = PaddingValues(bottom = 96.dp)
+                    .widthIn(max = 880.dp)
             ) {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(bottom = 96.dp)
+                ) {
                 // 1. Live Multi-Timezone Clocks Strip
                 item(key = "live_clocks") {
                     LiveTimeZonesStrip(
@@ -272,12 +303,24 @@ fun DashboardScreen(
                     )
                 }
 
+                // 3b. Prominent Clash Alert Banner listing every overlapping pair separately
+                if (data.daySchedule.clashPairs.isNotEmpty()) {
+                    item(key = "clash_alert_banner") {
+                        DayClashAlertBanner(
+                            clashPairs = data.daySchedule.clashPairs,
+                            sourcesById = sourcesById,
+                            onShowClashesOnly = { onFilterChange(ScheduleFilter.ClashesOnly) }
+                        )
+                    }
+                }
+
                 // 4. View Mode Toggle + Source Filter Chips
                 item(key = "controls") {
                     ScheduleControlsSection(
                         viewMode = data.viewMode,
                         filter = data.filter,
                         sources = data.sources,
+                        clashCount = data.daySchedule.clashPairs.size,
                         onViewModeChange = onViewModeChange,
                         onFilterChange = onFilterChange
                     )
@@ -323,11 +366,14 @@ fun DashboardScreen(
                                 )
                                 is TimelineEntry.BlockItem -> ScheduleBlockCard(
                                     item = entry,
-                                    onClick = { onTapBlock(entry.block) }
+                                    onClick = { onTapBlock(entry.block) },
+                                    onReschedule = { onRescheduleBlock(entry.block, data.selectedDateIst) },
+                                    onCancel = { onCancelBlock(entry.block, data.selectedDateIst) }
                                 )
                             }
                         }
                     }
+                }
                 }
             }
         }
@@ -540,7 +586,7 @@ private fun CalendarSyncStatusCard(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                        val autoNote = if (hasAnyActiveSync && settings.autoRefreshEnabled) " · 30s live" else ""
+                        val autoNote = if (hasAnyActiveSync && settings.autoRefreshEnabled) " · live sync" else ""
                         Text(
                             text = (lastSyncLabel ?: when {
                                 isTwoWayConnected -> "Two-way sync active · all events count as Blocked"
@@ -739,8 +785,12 @@ private fun WeekSelectorCard(
                 weekDays.forEach { day ->
                     val isSelected = day == selectedDateIst
                     val isToday = day == todayIst
-                    val hasBlocks = remember(day, blocks) {
-                        blocks.any { AvailabilityEngine.occursOnDate(it, day) }
+                    val dayBlocks = remember(day, blocks) {
+                        blocks.filter { AvailabilityEngine.occursOnDate(it, day) }
+                    }
+                    val hasBlocks = dayBlocks.isNotEmpty()
+                    val hasClash = remember(dayBlocks) {
+                        AvailabilityEngine.computeClashPairs(dayBlocks).isNotEmpty()
                     }
                     val dayLetter = remember(day) {
                         day.dayOfWeek.name.take(3).lowercase(Locale.US)
@@ -753,7 +803,9 @@ private fun WeekSelectorCard(
                             .clip(RoundedCornerShape(12.dp))
                             .background(
                                 when {
+                                    isSelected && hasClash -> palette.conflict
                                     isSelected -> palette.accent
+                                    hasClash -> palette.conflictSoft
                                     isToday -> palette.accentSoft
                                     else -> Color.Transparent
                                 }
@@ -762,12 +814,14 @@ private fun WeekSelectorCard(
                             .padding(vertical = 8.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        val selectedFg = if (palette.isDark) Color(0xFF0B1120) else Color.White
+                        val selectedFg = if (palette.isDark && !hasClash) Color(0xFF0B1120) else Color.White
                         Text(
                             text = dayLetter,
                             style = MaterialTheme.typography.labelMedium,
+                            fontWeight = if (hasClash) FontWeight.Bold else FontWeight.Medium,
                             color = when {
-                                isSelected -> selectedFg.copy(alpha = 0.85f)
+                                isSelected -> selectedFg.copy(alpha = 0.9f)
+                                hasClash -> palette.conflict
                                 isToday -> palette.accentDark
                                 else -> palette.inkMuted
                             }
@@ -776,8 +830,10 @@ private fun WeekSelectorCard(
                         Text(
                             text = day.dayOfMonth.toString(),
                             style = MaterialTheme.typography.titleMedium,
+                            fontWeight = if (isSelected || isToday || hasClash) FontWeight.Bold else FontWeight.Medium,
                             color = when {
                                 isSelected -> selectedFg
+                                hasClash -> palette.conflict
                                 isToday -> palette.accentDark
                                 else -> palette.ink
                             }
@@ -785,15 +841,106 @@ private fun WeekSelectorCard(
                         Spacer(modifier = Modifier.height(4.dp))
                         Box(
                             modifier = Modifier
-                                .size(5.dp)
+                                .size(if (hasClash) 7.dp else 5.dp)
                                 .clip(CircleShape)
                                 .background(
                                     when {
+                                        hasClash && isSelected -> Color.White
+                                        hasClash -> palette.conflict
                                         !hasBlocks -> Color.Transparent
                                         isSelected -> selectedFg
                                         else -> palette.accent
                                     }
                                 )
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DayClashAlertBanner(
+    clashPairs: List<com.example.domain.ClashPair>,
+    sourcesById: Map<String, ScheduleSource>,
+    onShowClashesOnly: () -> Unit
+) {
+    val palette = LocalTutorPalette.current
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp, end = 16.dp, top = 12.dp)
+            .testTag("day_clash_alert_banner"),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = palette.conflictSoft),
+        border = BorderStroke(1.5.dp, palette.conflict)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.WarningAmber,
+                        contentDescription = "Timing clash detected",
+                        tint = palette.conflict,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Text(
+                        text = "${clashPairs.size} Timing Clash${if (clashPairs.size > 1) "es" else ""} on This Day",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.conflict
+                    )
+                }
+                TextButton(
+                    onClick = onShowClashesOnly,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    modifier = Modifier.testTag("day_show_clashes_only_button")
+                ) {
+                    Text(
+                        text = "View Only",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = palette.conflict
+                    )
+                }
+            }
+            clashPairs.forEach { pair ->
+                val srcA = sourcesById[pair.first.sourceId]?.name?.let { " [$it]" } ?: ""
+                val srcB = sourcesById[pair.second.sourceId]?.name?.let { " [$it]" } ?: ""
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = palette.surface,
+                    border = BorderStroke(1.dp, palette.conflictBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = "${pair.first.title}$srcA  ↔  ${pair.second.title}$srcB",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.ink
+                        )
+                        Text(
+                            text = "Overlaps ${TimeZoneCatalog.formatMinutesOfDay(pair.overlapStartMinuteIst)} – ${TimeZoneCatalog.formatMinutesOfDay(pair.overlapEndMinuteIst)} IST",
+                            fontFamily = MonoFontFamily,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.conflict
                         )
                     }
                 }
@@ -884,6 +1031,7 @@ private fun ScheduleControlsSection(
     viewMode: DashboardViewMode,
     filter: ScheduleFilter,
     sources: List<ScheduleSource>,
+    clashCount: Int,
     onViewModeChange: (DashboardViewMode) -> Unit,
     onFilterChange: (ScheduleFilter) -> Unit
 ) {
@@ -933,6 +1081,36 @@ private fun ScheduleControlsSection(
                     onClick = { onFilterChange(ScheduleFilter.All) },
                     label = { Text("All Slots") }
                 )
+            }
+            if (clashCount > 0 || filter == ScheduleFilter.ClashesOnly) {
+                item {
+                    FilterChip(
+                        selected = filter == ScheduleFilter.ClashesOnly,
+                        onClick = { onFilterChange(ScheduleFilter.ClashesOnly) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.WarningAmber,
+                                contentDescription = null,
+                                tint = palette.conflict,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        label = {
+                            Text(
+                                text = "Clashes ($clashCount)",
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = palette.conflictSoft.copy(alpha = 0.65f),
+                            labelColor = palette.conflict,
+                            selectedContainerColor = palette.conflict,
+                            selectedLabelColor = Color.White,
+                            selectedLeadingIconColor = Color.White
+                        ),
+                        modifier = Modifier.testTag("filter_clashes_only_chip")
+                    )
+                }
             }
             item {
                 FilterChip(
@@ -1104,12 +1282,15 @@ private fun AvailableSlotCard(
 @Composable
 private fun ScheduleBlockCard(
     item: TimelineEntry.BlockItem,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onReschedule: () -> Unit,
+    onCancel: () -> Unit
 ) {
     val palette = LocalTutorPalette.current
     val sourceColor = parseHexColor(item.source?.colorHex ?: "#2563EB", palette.accent)
     val primary = item.zoneIntervals.firstOrNull()
     val secondary = item.zoneIntervals.drop(1)
+    val studentZone = item.studentZoneInterval
     val duration = AvailabilityEngine.formatDurationHours(item.endMinuteIst - item.startMinuteIst)
 
     Card(
@@ -1124,12 +1305,16 @@ private fun ScheduleBlockCard(
             if (item.hasOverlap) palette.conflictBorder else palette.border
         )
     ) {
-        Row(modifier = Modifier.fillMaxWidth()) {
-            // Subtle source color accent stripe
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(IntrinsicSize.Min)
+        ) {
+            // Subtle source color accent stripe matching full card height
             Box(
                 modifier = Modifier
                     .width(5.dp)
-                    .height(104.dp)
+                    .fillMaxHeight()
                     .background(sourceColor)
             )
             Column(
@@ -1250,18 +1435,36 @@ private fun ScheduleBlockCard(
                     )
                 }
 
-                if (item.block.notes.isNotBlank()) {
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = item.block.notes,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.inkMuted,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                if (secondary.isNotEmpty()) {
+                // If a Student / Session Time Zone is assigned, display IST + ONLY that student timezone!
+                if (studentZone != null) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    val shift = if (studentZone.dayShiftLabel.isNotEmpty()) " (${studentZone.dayShiftLabel})" else ""
+                    Surface(
+                        shape = RoundedCornerShape(9.dp),
+                        color = palette.accentSoft,
+                        border = BorderStroke(1.dp, palette.accentBorder)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Public,
+                                contentDescription = "Student time zone",
+                                tint = palette.accentDark,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = "${studentZone.shortCode}: ${studentZone.rangeWithAbbrev}$shift",
+                                fontFamily = MonoFontFamily,
+                                fontWeight = FontWeight.SemiBold,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.accentDark
+                            )
+                        }
+                    }
+                } else if (secondary.isNotEmpty()) {
                     Spacer(modifier = Modifier.height(8.dp))
                     Row(
                         modifier = Modifier
@@ -1281,6 +1484,80 @@ private fun ScheduleBlockCard(
                                     style = MaterialTheme.typography.labelSmall,
                                     color = palette.inkSecondary,
                                     modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (item.block.notes.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = item.block.notes,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.inkMuted,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                // Reschedule & Cancel strictly for manually blocked sessions (never synced calendar links)
+                if (item.block.isManualBlock) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Surface(
+                            onClick = onReschedule,
+                            shape = RoundedCornerShape(9.dp),
+                            color = palette.background,
+                            border = BorderStroke(1.dp, palette.borderStrong),
+                            modifier = Modifier.testTag("reschedule_block_${item.block.id}")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Schedule,
+                                    contentDescription = "Reschedule class",
+                                    tint = palette.accentDark,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "Reschedule",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    color = palette.ink
+                                )
+                            }
+                        }
+
+                        Surface(
+                            onClick = onCancel,
+                            shape = RoundedCornerShape(9.dp),
+                            color = palette.danger.copy(alpha = 0.08f),
+                            border = BorderStroke(1.dp, palette.danger.copy(alpha = 0.35f)),
+                            modifier = Modifier.testTag("cancel_block_${item.block.id}")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Cancel,
+                                    contentDescription = "Cancel class",
+                                    tint = palette.danger,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "Cancel",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    color = palette.danger
                                 )
                             }
                         }

@@ -45,7 +45,11 @@ enum class AppThemeId(val displayName: String, val subtitle: String) {
     DAYLIGHT_STUDIO("Daylight Studio", "Crisp porcelain & cobalt"),
     JAIPUR_TERRACOTTA("Jaipur Mandana", "Warm sandstone & terracotta"),
     ROYAL_INDIGO("Royal Indigo", "Soft mist & temple indigo"),
-    MIDNIGHT_SLATE("Midnight Slate", "OLED dark battery-saver");
+    MIDNIGHT_SLATE("Midnight Slate", "OLED dark battery-saver"),
+    EMERALD_GARDEN("Emerald Haveli", "Sage parchment & jewel emerald"),
+    SAFFRON_LOTUS("Saffron Lotus", "Warm ivory & marigold crimson"),
+    PEACOCK_TEAL("Peacock Courtyard", "Alabaster & deep Jaipur teal"),
+    OBSIDIAN_GOLD("Obsidian Mandana", "Charcoal OLED & temple gold");
 
     companion object {
         fun fromRaw(raw: String?): AppThemeId =
@@ -142,6 +146,10 @@ data class TutorSettings(
     val reminderMinutesBefore: Int = 5,
     val reminderToneUri: String = "",
     val reminderToneTitle: String = "Default Notification",
+    val alarmEnabled: Boolean = false,
+    val alarmMinutesBefore: Int = 15,
+    val alarmToneUri: String = "",
+    val alarmToneTitle: String = "Default Alarm",
     val autoRefreshEnabled: Boolean = true,
     val tutorialCompleted: Boolean = false,
     val createdAt: Timestamp? = null,
@@ -273,6 +281,8 @@ data class ScheduleBlockDto(
     val notes: String = "",
     val externalEventId: String? = null,
     val syncOrigin: String? = null,
+    val studentTimeZoneId: String? = null,
+    val excludedDatesIso: List<String> = emptyList(),
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 ) {
@@ -294,6 +304,8 @@ data class ScheduleBlockDto(
         notes = notes,
         externalEventId = externalEventId?.takeIf { it.isNotBlank() },
         syncOrigin = SyncOrigin.fromRaw(syncOrigin),
+        studentTimeZoneId = studentTimeZoneId?.takeIf { it.isNotBlank() },
+        excludedDatesIso = excludedDatesIso.filter { it.length == 10 }.distinct(),
         createdAt = createdAt,
         updatedAt = updatedAt
     )
@@ -315,9 +327,14 @@ data class ScheduleBlock(
     val notes: String = "",
     val externalEventId: String? = null,
     val syncOrigin: SyncOrigin = SyncOrigin.MANUAL,
+    val studentTimeZoneId: String? = null,
+    val excludedDatesIso: List<String> = emptyList(),
     val createdAt: Timestamp? = null,
     val updatedAt: Timestamp? = null
 ) {
     val isGoogleCalendarBacked: Boolean
         get() = !externalEventId.isNullOrBlank() && !externalEventId.startsWith("ics:")
+
+    val isManualBlock: Boolean
+        get() = syncOrigin == SyncOrigin.MANUAL
 }

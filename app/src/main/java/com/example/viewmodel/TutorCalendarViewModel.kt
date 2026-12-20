@@ -21,11 +21,17 @@ import com.example.sync.CalendarApiException
 import com.example.sync.GoogleCalendarApiService
 import com.example.sync.IcsCalendarSyncService
 import com.google.firebase.firestore.FirebaseFirestoreException
+import java.time.DayOfWeek
 import java.time.Instant
 import java.time.LocalDate
 import java.time.YearMonth
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -37,12 +43,15 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 enum class AppTab {
     DAY,
+    WEEK_GRID,
     MONTH,
+    STATS,
     SETTINGS
 }
 
@@ -55,8 +64,24 @@ sealed interface ScheduleFilter {
     data object All : ScheduleFilter
     data object AvailableOnly : ScheduleFilter
     data object BlockedOnly : ScheduleFilter
+    data object ClashesOnly : ScheduleFilter
     data class BySource(val sourceId: String) : ScheduleFilter
 }
+
+enum class SeriesActionScope {
+    ONLY_THIS_CLASS,
+    WHOLE_UPCOMING_SERIES
+}
+
+data class RescheduleDialogState(
+    val block: ScheduleBlock,
+    val occurrenceDateIst: LocalDate
+)
+
+data class CancelDialogState(
+    val block: ScheduleBlock,
+    val occurrenceDateIst: LocalDate
+)
 
 data class BlockEditorState(
     val existingBlock: ScheduleBlock? = null,
@@ -107,17 +132,32 @@ class TutorCalendarViewModel(
     private val _showShareAvailability = MutableStateFlow(false)
     val showShareAvailability: StateFlow<Boolean> = _showShareAvailability.asStateFlow()
 
+    private val _showSearch = MutableStateFlow(false)
+    val showSearch: StateFlow<Boolean> = _showSearch.asStateFlow()
+
     private val _showTutorialOverlay = MutableStateFlow(false)
     val showTutorialOverlay: StateFlow<Boolean> = _showTutorialOverlay.asStateFlow()
 
     private val _blockEditor = MutableStateFlow<BlockEditorState?>(null)
     val blockEditor: StateFlow<BlockEditorState?> = _blockEditor.asStateFlow()
 
+    private val _rescheduleDialog = MutableStateFlow<RescheduleDialogState?>(null)
+    val rescheduleDialog: StateFlow<RescheduleDialogState?> = _rescheduleDialog.asStateFlow()
+
+    private val _cancelDialog = MutableStateFlow<CancelDialogState?>(null)
+    val cancelDialog: StateFlow<CancelDialogState?> = _cancelDialog.asStateFlow()
+
     private val _isSaving = MutableStateFlow(false)
     val isSaving: StateFlow<Boolean> = _isSaving.asStateFlow()
 
     private val _isSyncingCalendar = MutableStateFlow(false)
     val isSyncingCalendar: StateFlow<Boolean> = _isSyncingCalendar.asStateFlow()
+
+    private val _isPullRefreshing = MutableStateFlow(false)
+    val isPullRefreshing: StateFlow<Boolean> = _isPullRefreshing.asStateFlow()
+
+    private val syncInFlight = AtomicBoolean(false)
+    private var lastResumeSyncEpochMs: Long = 0L
 
     // Access token kept strictly in memory (never logged or persisted to disk)
     private val _googleCalendarToken = MutableStateFlow<String?>(null)
@@ -130,12 +170,19 @@ class TutorCalendarViewModel(
     private val _snackbarMessage = MutableSharedFlow<String>(extraBufferCapacity = 6)
     val snackbarMessage: SharedFlow<String> = _snackbarMessage.asSharedFlow()
 
-    // Battery-conscious live clock ticking every 30s only while UI is subscribed
-    val currentInstant: StateFlow<Instant> = flow {
-        while (true) {
-            emit(Instant.now())
-            delay(30_000L)
-        }
+    private val _manualRefreshPulse = MutableStateFlow(0L)
+
+    // Battery-conscious live clock ticking every 30s while subscribed, plus immediate updates on app open/resume
+    val currentInstant: StateFlow<Instant> = combine(
+        flow {
+            while (true) {
+                emit(Instant.now())
+                delay(30_000L)
+            }
+        },
+        _manualRefreshPulse
+    ) { _, _ ->
+        Instant.now()
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
@@ -183,6 +230,7 @@ class TutorCalendarViewModel(
             )
         ) as TutorUiState
     }
+        .flowOn(Dispatchers.Default)
         .catch { error ->
             val firestoreError = generateSequence(error) { it.cause }
                 .filterIsInstance<FirebaseFirestoreException>()
@@ -245,15 +293,66 @@ class TutorCalendarViewModel(
 
     fun selectTab(tab: AppTab) {
         _showShareAvailability.value = false
+        _showSearch.value = false
         _activeTab.value = tab
     }
 
     fun openShareAvailability() {
+        _showSearch.value = false
         _showShareAvailability.value = true
     }
 
     fun closeShareAvailability() {
         _showShareAvailability.value = false
+    }
+
+    fun openSearch() {
+        _showShareAvailability.value = false
+        _showSearch.value = true
+    }
+
+    fun closeSearch() {
+        _showSearch.value = false
+    }
+
+    fun jumpToDateInDayView(date: LocalDate) {
+        _selectedDateIst.value = date
+        _visibleMonth.value = YearMonth.from(date)
+        _showSearch.value = false
+        _showShareAvailability.value = false
+        _activeTab.value = AppTab.DAY
+    }
+
+    /** Immediately refreshes live clocks whenever the app opens or resumes. */
+    fun refreshNowInstant() {
+        _manualRefreshPulse.value = System.currentTimeMillis()
+    }
+
+    /**
+     * Triggered when the app comes to the foreground (open/resume).
+     * Refreshes clocks immediately and silently syncs linked calendars (debounced 2s).
+     */
+    fun refreshOnAppResume(silentGoogleToken: String? = null) {
+        refreshNowInstant()
+        if (!silentGoogleToken.isNullOrBlank()) {
+            _googleCalendarToken.value = silentGoogleToken
+        }
+        val nowMs = System.currentTimeMillis()
+        if (nowMs - lastResumeSyncEpochMs < 2_000L) return
+        lastResumeSyncEpochMs = nowMs
+        syncAllCalendars(silent = true)
+    }
+
+    /**
+     * Pull-to-refresh gesture on Day / Month screens.
+     * Refreshes immediately and silently syncs all connected calendars without popup flashes.
+     */
+    fun pullToRefresh(silentGoogleToken: String? = null) {
+        refreshNowInstant()
+        if (!silentGoogleToken.isNullOrBlank()) {
+            _googleCalendarToken.value = silentGoogleToken
+        }
+        syncAllCalendars(silent = true, isPullToRefresh = true)
     }
 
     fun openTutorial() {
@@ -297,6 +396,165 @@ class TutorCalendarViewModel(
         _blockEditor.value = null
     }
 
+    /** Opens Reschedule dialog strictly for manually blocked sessions (never synced calendar links). */
+    fun openRescheduleDialog(block: ScheduleBlock, occurrenceDateIst: LocalDate = _selectedDateIst.value) {
+        if (!block.isManualBlock) return
+        _blockEditor.value = null
+        _rescheduleDialog.value = RescheduleDialogState(block = block, occurrenceDateIst = occurrenceDateIst)
+    }
+
+    fun closeRescheduleDialog() {
+        _rescheduleDialog.value = null
+    }
+
+    /** Opens Cancel dialog strictly for manually blocked sessions (never synced calendar links). */
+    fun openCancelDialog(block: ScheduleBlock, occurrenceDateIst: LocalDate = _selectedDateIst.value) {
+        if (!block.isManualBlock) return
+        _blockEditor.value = null
+        _cancelDialog.value = CancelDialogState(block = block, occurrenceDateIst = occurrenceDateIst)
+    }
+
+    fun closeCancelDialog() {
+        _cancelDialog.value = null
+    }
+
+    fun confirmReschedule(
+        originalBlock: ScheduleBlock,
+        occurrenceDateIst: LocalDate,
+        scope: SeriesActionScope,
+        newDateIst: LocalDate,
+        newDaysOfWeek: List<DayOfWeek>,
+        newStartMinuteIst: Int,
+        newEndMinuteIst: Int
+    ) {
+        if (!originalBlock.isManualBlock) return
+        viewModelScope.launch {
+            _isSaving.value = true
+            val workspace = (uiState.value as? TutorUiState.Ready)?.data
+            val sourceName = workspace?.sources?.firstOrNull { it.id == originalBlock.sourceId }?.name
+            val token = _googleCalendarToken.value
+
+            val result: Result<Unit> = when {
+                originalBlock.recurrenceType == RecurrenceType.SINGLE -> {
+                    val updated = originalBlock.copy(
+                        dateIso = newDateIst.toString(),
+                        startMinuteIst = newStartMinuteIst,
+                        endMinuteIst = newEndMinuteIst
+                    )
+                    val googleEventId = updated.externalEventId?.takeIf { it.isNotBlank() }
+                    if (updated.isGoogleCalendarBacked && googleEventId != null && !token.isNullOrBlank()) {
+                        runCatching {
+                            googleCalendarApi.updateEvent(
+                                accessToken = token,
+                                googleEventId = googleEventId,
+                                block = updated,
+                                sourceName = sourceName
+                            )
+                        }
+                    }
+                    repository.updateBlock(currentUserId, updated)
+                }
+
+                scope == SeriesActionScope.ONLY_THIS_CLASS -> {
+                    val rescheduledSingle = ScheduleBlock(
+                        id = "",
+                        title = originalBlock.title,
+                        sourceId = originalBlock.sourceId,
+                        blockKind = BlockKind.COMPANY_BLOCK,
+                        recurrenceType = RecurrenceType.SINGLE,
+                        dateIso = newDateIst.toString(),
+                        daysOfWeek = emptyList(),
+                        startDateIso = null,
+                        endDateIso = null,
+                        startMinuteIst = newStartMinuteIst,
+                        endMinuteIst = newEndMinuteIst,
+                        notes = originalBlock.notes,
+                        externalEventId = null,
+                        syncOrigin = SyncOrigin.MANUAL,
+                        studentTimeZoneId = originalBlock.studentTimeZoneId,
+                        excludedDatesIso = emptyList()
+                    )
+                    repository.rescheduleSingleOccurrenceOfWeeklyBlock(
+                        userId = currentUserId,
+                        originalWeekly = originalBlock,
+                        occurrenceDateIst = occurrenceDateIst,
+                        rescheduledSingle = rescheduledSingle
+                    ).map { Unit }
+                }
+
+                else -> {
+                    val safeDays = newDaysOfWeek.ifEmpty { listOf(newDateIst.dayOfWeek) }.distinct()
+                    val updatedSeries = originalBlock.copy(
+                        daysOfWeek = safeDays,
+                        startDateIso = newDateIst.toString(),
+                        startMinuteIst = newStartMinuteIst,
+                        endMinuteIst = newEndMinuteIst,
+                        excludedDatesIso = emptyList()
+                    )
+                    repository.rescheduleUpcomingWeeklySeries(
+                        userId = currentUserId,
+                        originalWeekly = originalBlock,
+                        fromDateIst = occurrenceDateIst,
+                        updatedSeries = updatedSeries
+                    )
+                }
+            }
+
+            _isSaving.value = false
+            result.onSuccess {
+                _rescheduleDialog.value = null
+                val label = when {
+                    originalBlock.recurrenceType == RecurrenceType.SINGLE -> "Class rescheduled"
+                    scope == SeriesActionScope.ONLY_THIS_CLASS -> "This class rescheduled"
+                    else -> "Upcoming series rescheduled"
+                }
+                _snackbarMessage.tryEmit(label)
+            }.onFailure { err ->
+                _snackbarMessage.tryEmit(err.localizedMessage ?: "Failed to reschedule class")
+            }
+        }
+    }
+
+    fun confirmCancel(
+        block: ScheduleBlock,
+        occurrenceDateIst: LocalDate,
+        scope: SeriesActionScope
+    ) {
+        if (!block.isManualBlock) return
+        if (block.recurrenceType == RecurrenceType.SINGLE) {
+            _cancelDialog.value = null
+            deleteBlock(block.id)
+            return
+        }
+        viewModelScope.launch {
+            _isSaving.value = true
+            val result = when (scope) {
+                SeriesActionScope.ONLY_THIS_CLASS -> repository.cancelSingleOccurrenceOfWeeklyBlock(
+                    userId = currentUserId,
+                    weeklyBlock = block,
+                    occurrenceDateIst = occurrenceDateIst
+                )
+                SeriesActionScope.WHOLE_UPCOMING_SERIES -> repository.cancelUpcomingWeeklySeriesFromDate(
+                    userId = currentUserId,
+                    weeklyBlock = block,
+                    fromDateIst = occurrenceDateIst
+                )
+            }
+            _isSaving.value = false
+            result.onSuccess {
+                _cancelDialog.value = null
+                val msg = if (scope == SeriesActionScope.ONLY_THIS_CLASS) {
+                    "Class cancelled for ${occurrenceDateIst.month.name.take(3).lowercase().replaceFirstChar { it.uppercase() }} ${occurrenceDateIst.dayOfMonth}"
+                } else {
+                    "Upcoming series cancelled"
+                }
+                _snackbarMessage.tryEmit(msg)
+            }.onFailure { err ->
+                _snackbarMessage.tryEmit(err.localizedMessage ?: "Failed to cancel class")
+            }
+        }
+    }
+
     fun selectTheme(themeId: AppThemeId) {
         viewModelScope.launch {
             repository.patchSettings(currentUserId, mapOf("themeId" to themeId.name))
@@ -329,12 +587,36 @@ class TutorCalendarViewModel(
         }
     }
 
+    fun updateAlarmSettings(
+        enabled: Boolean,
+        minutesBefore: Int,
+        toneUri: String,
+        toneTitle: String
+    ) {
+        viewModelScope.launch {
+            val safeMinutes = minutesBefore.coerceIn(1, 180)
+            val safeTitle = SecurityValidator.sanitizeSingleLineText(toneTitle, 80)
+                .ifBlank { "Default Alarm" }
+            repository.patchSettings(
+                currentUserId,
+                mapOf(
+                    "alarmEnabled" to enabled,
+                    "alarmMinutesBefore" to safeMinutes,
+                    "alarmToneUri" to toneUri.take(512),
+                    "alarmToneTitle" to safeTitle
+                )
+            ).onFailure {
+                _snackbarMessage.tryEmit(it.localizedMessage ?: "Failed to save alarm preference")
+            }
+        }
+    }
+
     fun setAutoRefreshEnabled(enabled: Boolean) {
         viewModelScope.launch {
             repository.patchSettings(currentUserId, mapOf("autoRefreshEnabled" to enabled))
                 .onSuccess {
                     _snackbarMessage.tryEmit(
-                        if (enabled) "Auto-refresh every 30s enabled (foreground only)"
+                        if (enabled) "Real-time silent refresh enabled"
                         else "Auto-refresh paused to save extra battery"
                     )
                 }
@@ -411,9 +693,9 @@ class TutorCalendarViewModel(
             }
             return
         }
-        if (_isSyncingCalendar.value) return
+        if (!syncInFlight.compareAndSet(false, true)) return
         viewModelScope.launch {
-            _isSyncingCalendar.value = true
+            if (!silent) _isSyncingCalendar.value = true
             try {
                 val settings = (uiState.value as? TutorUiState.Ready)?.data?.settings
                 val sourceId = assignedSourceIdOverride
@@ -438,15 +720,13 @@ class TutorCalendarViewModel(
                     updateExistingSourceTag = updateExistingSourceTag
                 ).getOrThrow()
 
-                repository.updateCalendarSyncMetadata(
-                    userId = currentUserId,
-                    googleCalendarSyncEnabled = true,
-                    googleCalendarSourceId = sourceId,
-                    lastCalendarSyncAt = System.currentTimeMillis()
-                )
-                if (!silent || summary.addedCount > 0 || summary.updatedCount > 0 || summary.removedCount > 0) {
-                    _snackbarMessage.tryEmit(
-                        "Google Calendar synced: ${summary.totalFetched} event${if (summary.totalFetched == 1) "" else "s"} (${summary.addedCount} added, ${summary.updatedCount} updated)"
+                val anyChanges = summary.addedCount > 0 || summary.updatedCount > 0 || summary.removedCount > 0
+                if (anyChanges || settings?.googleCalendarSyncEnabled != true || settings.googleCalendarSourceId != sourceId) {
+                    repository.updateCalendarSyncMetadata(
+                        userId = currentUserId,
+                        googleCalendarSyncEnabled = true,
+                        googleCalendarSourceId = sourceId,
+                        lastCalendarSyncAt = System.currentTimeMillis()
                     )
                 }
             } catch (e: CancellationException) {
@@ -464,6 +744,7 @@ class TutorCalendarViewModel(
                 if (!silent) _snackbarMessage.tryEmit(e.localizedMessage ?: "Failed to sync Google Calendar")
             } finally {
                 _isSyncingCalendar.value = false
+                syncInFlight.set(false)
             }
         }
     }
@@ -600,10 +881,15 @@ class TutorCalendarViewModel(
     }
 
     /**
-     * Syncs Google Calendar (if authorized) and every enabled iCal (.ics) link.
-     * Used by manual Sync button and the battery-safe 30-second foreground ticker.
+     * Syncs Google Calendar (if authorized) and every enabled iCal (.ics) link in parallel.
+     * Completely silent on success (no popup flash like "3 updated, 5 removed"); updates Firestore
+     * metadata only when actual changes occur so the screen never flickers.
      */
-    fun syncAllCalendars(silent: Boolean = false, forceUpdateSourceTags: Boolean = false) {
+    fun syncAllCalendars(
+        silent: Boolean = true,
+        forceUpdateSourceTags: Boolean = false,
+        isPullToRefresh: Boolean = false
+    ) {
         val workspace = (uiState.value as? TutorUiState.Ready)?.data ?: return
         val settings = workspace.settings
         val token = _googleCalendarToken.value
@@ -611,107 +897,131 @@ class TutorCalendarViewModel(
         val hasGoogle = settings.googleCalendarSyncEnabled && !token.isNullOrBlank()
 
         if (!hasGoogle && activeLinks.isEmpty()) {
-            if (!silent) _snackbarMessage.tryEmit("Connect Google Calendar or add a calendar link first.")
+            if (!silent && !isPullToRefresh) {
+                _snackbarMessage.tryEmit("Connect Google Calendar or add a calendar link first.")
+            }
             return
         }
-        if (_isSyncingCalendar.value) return
+        if (!syncInFlight.compareAndSet(false, true)) return
 
         viewModelScope.launch {
-            _isSyncingCalendar.value = true
+            if (isPullToRefresh) {
+                _isPullRefreshing.value = true
+            } else if (!silent) {
+                _isSyncingCalendar.value = true
+            }
             try {
                 val anchor = _selectedDateIst.value
                 val windowStart = anchor.minusDays(7)
                 val windowEndGoogle = anchor.plusDays(60)
                 val windowEndIcs = anchor.plusDays(90)
 
-                var totalFetched = 0
-                var totalAdded = 0
-                var totalUpdated = 0
-                var totalRemoved = 0
-                var hadError: String? = null
-
-                if (hasGoogle && token != null) {
-                    try {
-                        val remoteEvents = googleCalendarApi.fetchPrimaryEvents(
-                            accessToken = token,
-                            startDateIst = windowStart,
-                            endDateIst = windowEndGoogle,
-                            assignedSourceId = settings.googleCalendarSourceId
-                        )
-                        val summary = repository.reconcileSyncedEvents(
-                            userId = currentUserId,
-                            origin = SyncOrigin.GOOGLE_CALENDAR,
-                            incomingEvents = remoteEvents,
-                            windowStartIst = windowStart,
-                            windowEndIst = windowEndGoogle,
-                            defaultSourceId = settings.googleCalendarSourceId,
-                            updateExistingSourceTag = forceUpdateSourceTags
-                        ).getOrThrow()
-                        totalFetched += summary.totalFetched
-                        totalAdded += summary.addedCount
-                        totalUpdated += summary.updatedCount
-                        totalRemoved += summary.removedCount
-                    } catch (e: CalendarApiException) {
-                        if (e.httpCode == 401) _googleCalendarToken.value = null
-                        hadError = e.message
-                    } catch (e: Exception) {
-                        hadError = e.localizedMessage
-                    }
-                }
-
-                for (link in activeLinks) {
-                    try {
-                        val parsed = icsSyncService.fetchAndParseIcsUrl(
-                            icsUrl = link.url,
-                            windowStartIst = windowStart,
-                            windowEndIst = windowEndIcs,
-                            linkId = link.id,
-                            assignedSourceId = link.sourceId
-                        )
-                        val prefix = if (link.id == "legacy_ics") "ics:" else "ics:${link.id}:"
-                        val summary = repository.reconcileSyncedEvents(
-                            userId = currentUserId,
-                            origin = SyncOrigin.ICS_LINK,
-                            incomingEvents = parsed,
-                            windowStartIst = windowStart,
-                            windowEndIst = windowEndIcs,
-                            defaultSourceId = link.sourceId,
-                            externalIdPrefixFilter = prefix,
-                            updateExistingSourceTag = forceUpdateSourceTags
-                        ).getOrThrow()
-                        totalFetched += summary.totalFetched
-                        totalAdded += summary.addedCount
-                        totalUpdated += summary.updatedCount
-                        totalRemoved += summary.removedCount
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Link sync failed for ${link.label}", e)
-                        if (hadError == null) hadError = "${link.label}: ${e.localizedMessage ?: "sync failed"}"
-                    }
-                }
-
-                repository.updateCalendarSyncMetadata(
-                    userId = currentUserId,
-                    lastCalendarSyncAt = System.currentTimeMillis()
+                data class FeedOutcome(
+                    val fetched: Int = 0,
+                    val added: Int = 0,
+                    val updated: Int = 0,
+                    val removed: Int = 0,
+                    val error: String? = null
                 )
 
-                val anyChanges = totalAdded > 0 || totalUpdated > 0 || totalRemoved > 0
-                if (!silent) {
-                    if (hadError != null && totalFetched == 0) {
-                        _snackbarMessage.tryEmit(hadError)
-                    } else {
-                        _snackbarMessage.tryEmit(
-                            "Calendars synced: $totalFetched event${if (totalFetched == 1) "" else "s"} ($totalAdded added, $totalUpdated updated)"
+                val outcomes = coroutineScope {
+                    val jobs = mutableListOf<kotlinx.coroutines.Deferred<FeedOutcome>>()
+
+                    if (hasGoogle && token != null) {
+                        jobs.add(
+                            async(Dispatchers.IO) {
+                                try {
+                                    val remoteEvents = googleCalendarApi.fetchPrimaryEvents(
+                                        accessToken = token,
+                                        startDateIst = windowStart,
+                                        endDateIst = windowEndGoogle,
+                                        assignedSourceId = settings.googleCalendarSourceId
+                                    )
+                                    val summary = repository.reconcileSyncedEvents(
+                                        userId = currentUserId,
+                                        origin = SyncOrigin.GOOGLE_CALENDAR,
+                                        incomingEvents = remoteEvents,
+                                        windowStartIst = windowStart,
+                                        windowEndIst = windowEndGoogle,
+                                        defaultSourceId = settings.googleCalendarSourceId,
+                                        updateExistingSourceTag = forceUpdateSourceTags
+                                    ).getOrThrow()
+                                    FeedOutcome(
+                                        fetched = summary.totalFetched,
+                                        added = summary.addedCount,
+                                        updated = summary.updatedCount,
+                                        removed = summary.removedCount
+                                    )
+                                } catch (e: CalendarApiException) {
+                                    if (e.httpCode == 401) _googleCalendarToken.value = null
+                                    FeedOutcome(error = e.message)
+                                } catch (e: Exception) {
+                                    FeedOutcome(error = e.localizedMessage)
+                                }
+                            }
                         )
                     }
-                } else if (anyChanges) {
-                    _snackbarMessage.tryEmit(
-                        "Auto-synced: $totalAdded new, $totalUpdated updated, $totalRemoved removed"
+
+                    for (link in activeLinks) {
+                        jobs.add(
+                            async(Dispatchers.IO) {
+                                try {
+                                    val parsed = icsSyncService.fetchAndParseIcsUrl(
+                                        icsUrl = link.url,
+                                        windowStartIst = windowStart,
+                                        windowEndIst = windowEndIcs,
+                                        linkId = link.id,
+                                        assignedSourceId = link.sourceId
+                                    )
+                                    val prefix = if (link.id == "legacy_ics") "ics:" else "ics:${link.id}:"
+                                    val summary = repository.reconcileSyncedEvents(
+                                        userId = currentUserId,
+                                        origin = SyncOrigin.ICS_LINK,
+                                        incomingEvents = parsed,
+                                        windowStartIst = windowStart,
+                                        windowEndIst = windowEndIcs,
+                                        defaultSourceId = link.sourceId,
+                                        externalIdPrefixFilter = prefix,
+                                        updateExistingSourceTag = forceUpdateSourceTags
+                                    ).getOrThrow()
+                                    FeedOutcome(
+                                        fetched = summary.totalFetched,
+                                        added = summary.addedCount,
+                                        updated = summary.updatedCount,
+                                        removed = summary.removedCount
+                                    )
+                                } catch (e: Exception) {
+                                    Log.w(TAG, "Link sync failed for ${link.label}", e)
+                                    FeedOutcome(error = "${link.label}: ${e.localizedMessage ?: "sync failed"}")
+                                }
+                            }
+                        )
+                    }
+                    jobs.awaitAll()
+                }
+
+                val totalFetched = outcomes.sumOf { it.fetched }
+                val totalChanges = outcomes.sumOf { it.added + it.updated + it.removed }
+                val firstError = outcomes.firstNotNullOfOrNull { it.error }
+
+                // Only write sync timestamp when events actually changed — avoids screen recomposition flicker!
+                if (totalChanges > 0) {
+                    repository.updateCalendarSyncMetadata(
+                        userId = currentUserId,
+                        lastCalendarSyncAt = System.currentTimeMillis()
                     )
+                }
+
+                // Never pop up "3 updated, 5 removed" banners; only report an error on explicit user action
+                if (!silent && firstError != null && totalFetched == 0) {
+                    _snackbarMessage.tryEmit(firstError)
                 }
             } catch (e: CancellationException) {
                 throw e
             } finally {
                 _isSyncingCalendar.value = false
+                _isPullRefreshing.value = false
+                syncInFlight.set(false)
             }
         }
     }
@@ -734,10 +1044,11 @@ class TutorCalendarViewModel(
 
             if (shouldWriteToGoogle && token != null) {
                 try {
-                    if (blockToSave.isGoogleCalendarBacked) {
+                    val existingGoogleId = blockToSave.externalEventId?.takeIf { it.isNotBlank() }
+                    if (blockToSave.isGoogleCalendarBacked && existingGoogleId != null) {
                         googleCalendarApi.updateEvent(
                             accessToken = token,
-                            googleEventId = blockToSave.externalEventId!!,
+                            googleEventId = existingGoogleId,
                             block = blockToSave,
                             sourceName = sourceName
                         )
@@ -785,9 +1096,10 @@ class TutorCalendarViewModel(
             val token = _googleCalendarToken.value
             var calendarDeleteNote = ""
 
-            if (targetBlock != null && targetBlock.isGoogleCalendarBacked && !token.isNullOrBlank()) {
+            val deleteGoogleId = targetBlock?.externalEventId?.takeIf { it.isNotBlank() }
+            if (targetBlock != null && targetBlock.isGoogleCalendarBacked && deleteGoogleId != null && !token.isNullOrBlank()) {
                 try {
-                    googleCalendarApi.deleteEvent(token, targetBlock.externalEventId!!)
+                    googleCalendarApi.deleteEvent(token, deleteGoogleId)
                     calendarDeleteNote = " & removed from Google Calendar"
                 } catch (e: CalendarApiException) {
                     Log.w(TAG, "Google Calendar delete failed (${e.httpCode})", e)

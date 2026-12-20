@@ -115,11 +115,35 @@ object TimeZoneCatalog {
         (listOf(PRIMARY_OPTION) + BUILT_IN_US_ZONES).associateBy { it.zoneId }
 
     fun safeZoneId(id: String): ZoneId {
+        if (id.isBlank()) return IST_ZONE
         return try {
-            ZoneId.of(id)
+            ZoneId.of(id.trim())
         } catch (_: Exception) {
             IST_ZONE
         }
+    }
+
+    /** Returns true if Daylight Saving Time is currently active in [zoneIdStr] at [instant]. */
+    fun isDstActiveNow(zoneIdStr: String, instant: Instant = Instant.now()): Boolean {
+        return runCatching {
+            safeZoneId(zoneIdStr).rules.isDaylightSavings(instant)
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Returns a human-readable summary of the next automatic DST transition for [zoneIdStr],
+     * or null when the timezone uses a fixed offset (e.g. IST, HST, Arizona).
+     */
+    fun nextDstTransitionLabel(zoneIdStr: String, fromInstant: Instant = Instant.now()): String? {
+        return runCatching {
+            val zone = safeZoneId(zoneIdStr)
+            if (zone.rules.isFixedOffset) return@runCatching null
+            val next = zone.rules.nextTransition(fromInstant) ?: return@runCatching null
+            val localDate = next.instant.atZone(zone).toLocalDate()
+            val formattedDate = localDate.format(DateTimeFormatter.ofPattern("MMM d", Locale.US))
+            val isSpringForward = next.offsetAfter.totalSeconds > next.offsetBefore.totalSeconds
+            if (isSpringForward) "DST starts $formattedDate" else "Standard starts $formattedDate"
+        }.getOrNull()
     }
 
     fun optionFor(zoneId: String): TimeZoneOption {
@@ -152,7 +176,7 @@ object TimeZoneCatalog {
      * and enforces no-DST rules for Hawaii (HST), Arizona (MST), and India (IST).
      */
     fun seasonalAbbreviation(zoneId: ZoneId, instant: Instant): String {
-        val isDst = zoneId.rules.isDaylightSavings(instant)
+        val isDst = runCatching { zoneId.rules.isDaylightSavings(instant) }.getOrDefault(false)
         return when (zoneId.id) {
             "Asia/Kolkata", "Asia/Calcutta" -> "IST"
             "America/New_York" -> if (isDst) "EDT" else "EST"

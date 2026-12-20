@@ -31,6 +31,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Alarm
 import androidx.compose.material.icons.rounded.BatterySaver
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -40,6 +41,7 @@ import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -76,10 +78,14 @@ import androidx.compose.ui.unit.dp
 import com.example.domain.TimeZoneCatalog
 import com.example.model.AppThemeId
 import com.example.model.CalendarLinkConfig
+import com.example.model.ScheduleBlock
 import com.example.model.ScheduleSource
 import com.example.model.TutorSettings
+import com.example.notifications.AlarmToneOption
+import com.example.notifications.FirstClassAlarmManager
 import com.example.notifications.ReminderScheduler
 import com.example.notifications.ReminderToneOption
+import com.example.sync.CalendarBackgroundSyncScheduler
 import com.example.ui.components.MandanaStampStrip
 import com.example.ui.theme.LocalTutorPalette
 import com.example.ui.theme.MonoFontFamily
@@ -314,6 +320,65 @@ fun ReminderSettingsCard(
                 )
             }
 
+            val osNotificationsEnabled = ReminderScheduler.areNotificationsEnabledInOs(context)
+            if (settings.reminderEnabled && !osNotificationsEnabled) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = palette.conflictSoft,
+                    border = BorderStroke(1.dp, palette.conflictBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.WarningAmber,
+                                contentDescription = null,
+                                tint = palette.conflict,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "Notifications are blocked in Android",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = palette.ink
+                            )
+                        }
+                        Text(
+                            text = "Allow notifications so class reminders and background sync alerts appear as top banners.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.inkSecondary
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                !ReminderScheduler.hasNotificationPermission(context)
+                            ) {
+                                Button(
+                                    onClick = {
+                                        notificationPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.testTag("enable_notifications_permission_button")
+                                ) {
+                                    Text("Allow Permission")
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = { ReminderScheduler.openAppNotificationSettings(context) },
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.testTag("open_os_notification_settings_button")
+                            ) {
+                                Text("Android Settings")
+                            }
+                        }
+                    }
+                }
+            }
+
             if (settings.reminderEnabled) {
                 // Lead Time Presets + Custom Input
                 Text(
@@ -454,33 +519,59 @@ fun ReminderSettingsCard(
                     }
                 }
 
-                // Test WhatsApp-style top notification button
-                OutlinedButton(
-                    onClick = {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                            !ReminderScheduler.hasNotificationPermission(context)
-                        ) {
-                            notificationPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
-                        } else {
-                            val sent = ReminderScheduler.sendTestHeadsUpNotification(context, settings)
-                            onNotify(
-                                if (sent) "Heads-up preview sent! Check top of screen."
-                                else "Please enable notifications for Tutor Calendar in Android Settings."
-                            )
-                        }
-                    },
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("test_heads_up_alert_button")
+                // Test instant & 5-second timed exact-alarm WhatsApp-style top notifications
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.NotificationsActive,
-                        contentDescription = null,
-                        modifier = Modifier.size(17.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Send Test Heads-Up Alert")
+                    OutlinedButton(
+                        onClick = {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                !ReminderScheduler.hasNotificationPermission(context)
+                            ) {
+                                notificationPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+                            } else {
+                                val sent = ReminderScheduler.sendTestHeadsUpNotification(context, settings)
+                                onNotify(
+                                    if (sent) "Heads-up preview sent! Check top of screen."
+                                    else "Please enable notifications for Tutor Calendar in Android Settings."
+                                )
+                            }
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("test_heads_up_alert_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.NotificationsActive,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text("Test Now", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                !ReminderScheduler.hasNotificationPermission(context)
+                            ) {
+                                notificationPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+                            } else {
+                                val scheduled = ReminderScheduler.scheduleTimedTestNotification(context, settings, delaySeconds = 5)
+                                onNotify(
+                                    if (scheduled) "Exact alarm set! Close app or wait 5s for top alert."
+                                    else "Enable notification permission to test timed alarm."
+                                )
+                            }
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("test_timed_alarm_button")
+                    ) {
+                        Text("Test Alarm (5s)", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                 }
             }
         }
@@ -1028,6 +1119,63 @@ fun CalendarSyncAndLinksCard(
                     }
                 }
             }
+
+            // Background Sync Status Strip (runs even when app is closed via Android JobScheduler)
+            val bgContext = LocalContext.current
+            val isBgScheduled = remember(settings.lastCalendarSyncAt, settings.googleCalendarSyncEnabled, links.size) {
+                CalendarBackgroundSyncScheduler.isPeriodicSyncScheduled(bgContext)
+            }
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = palette.availableSoft,
+                border = BorderStroke(1.dp, palette.availableBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Sync,
+                                contentDescription = null,
+                                tint = palette.availableDark,
+                                modifier = Modifier.size(17.dp)
+                            )
+                            Text(
+                                text = if (isBgScheduled) "Background Sync Active (Every 15 min)" else "Background Sync Ready",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = palette.availableDark
+                            )
+                        }
+                        TextButton(
+                            onClick = {
+                                CalendarBackgroundSyncScheduler.schedulePeriodicSync(bgContext)
+                                CalendarBackgroundSyncScheduler.triggerImmediateBackgroundSync(bgContext)
+                                onSyncAllCalendars()
+                            },
+                            enabled = !isSyncing,
+                            modifier = Modifier.testTag("run_background_sync_now_button")
+                        ) {
+                            Text("Sync Now", color = palette.availableDark)
+                        }
+                    }
+                    Text(
+                        text = "Checks linked calendars automatically even when the app is closed, alerts you on new sessions, and schedules on-time push reminders.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.inkSecondary
+                    )
+                }
+            }
         }
     }
 
@@ -1264,3 +1412,435 @@ private fun AddCalendarLinkDialog(
         }
     )
 }
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun FirstClassAlarmCard(
+    settings: TutorSettings,
+    blocks: List<ScheduleBlock>,
+    nowInstant: Instant,
+    onUpdateAlarm: (enabled: Boolean, minutesBefore: Int, toneUri: String, toneTitle: String) -> Unit,
+    onNotify: (String) -> Unit
+) {
+    val palette = LocalTutorPalette.current
+    val context = LocalContext.current
+
+    var customMinutesText by remember(settings.alarmMinutesBefore) {
+        mutableStateOf(settings.alarmMinutesBefore.toString())
+    }
+    var showAlarmTonesDialog by remember { mutableStateOf(false) }
+
+    val nextPlannedAlarm = remember(settings.alarmEnabled, settings.alarmMinutesBefore, blocks, nowInstant) {
+        FirstClassAlarmManager.computeNextFirstClassAlarm(
+            settings = settings,
+            blocks = blocks,
+            nowMs = nowInstant.toEpochMilli()
+        )
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            onUpdateAlarm(true, settings.alarmMinutesBefore, settings.alarmToneUri, settings.alarmToneTitle)
+            onNotify("Automatic first-class alarm enabled!")
+        } else {
+            onNotify("Allow notifications so your first-class alarm shows Stop & Snooze controls.")
+        }
+    }
+
+    val alarmTonePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            @Suppress("DEPRECATION")
+            val pickedUri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                result.data?.getParcelableExtra(RingtoneManager.EXTRA_RINGTONE_PICKED_URI, Uri::class.java)
+            } else {
+                result.data?.getParcelableExtra(RingtoneManager.EXTRA_RINGTONE_PICKED_URI)
+            }
+            val uriStr = pickedUri?.toString() ?: ""
+            val title = ReminderScheduler.resolveToneTitle(context, pickedUri)
+                .replace("Default Notification", "Default Alarm")
+            onUpdateAlarm(settings.alarmEnabled, settings.alarmMinutesBefore, uriStr, title)
+            onNotify("Alarm tune set to $title")
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose { FirstClassAlarmManager.stopAlarmSound() }
+    }
+
+    Card(
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = palette.surface),
+        border = BorderStroke(1.dp, if (settings.alarmEnabled) palette.accentBorder else palette.border)
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Alarm,
+                        contentDescription = null,
+                        tint = if (settings.alarmEnabled) palette.accent else palette.inkMuted,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column {
+                        Text(
+                            text = "First-Class Alarm & Tunes",
+                            style = MaterialTheme.typography.titleLarge,
+                            color = palette.ink
+                        )
+                        Text(
+                            text = "Auto-creates an exact alarm before your earliest class each day.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.inkMuted
+                        )
+                    }
+                }
+                Switch(
+                    checked = settings.alarmEnabled,
+                    onCheckedChange = { enable ->
+                        if (enable && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                            !ReminderScheduler.hasNotificationPermission(context)
+                        ) {
+                            notificationPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+                        } else {
+                            onUpdateAlarm(enable, settings.alarmMinutesBefore, settings.alarmToneUri, settings.alarmToneTitle)
+                            onNotify(if (enable) "First-class alarm turned ON" else "First-class alarm turned OFF")
+                        }
+                    },
+                    modifier = Modifier.testTag("first_class_alarm_switch")
+                )
+            }
+
+            // Live Next First-Class Alarm preview
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = if (settings.alarmEnabled && nextPlannedAlarm != null) palette.accentSoft else palette.background,
+                border = BorderStroke(
+                    1.dp,
+                    if (settings.alarmEnabled && nextPlannedAlarm != null) palette.accentBorder else palette.border
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Text(
+                        text = "NEXT FIRST-CLASS ALARM",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (settings.alarmEnabled && nextPlannedAlarm != null) palette.accentDark else palette.inkMuted
+                    )
+                    if (nextPlannedAlarm != null) {
+                        val alarmTimeZdt = Instant.ofEpochMilli(nextPlannedAlarm.triggerAtMs).atZone(TimeZoneCatalog.IST_ZONE)
+                        val alarmTimeLabel = alarmTimeZdt.format(DateTimeFormatter.ofPattern("EEE, MMM d · h:mm a", Locale.US))
+                        val classStartLabel = TimeZoneCatalog.formatMinutesOfDay(nextPlannedAlarm.block.startMinuteIst)
+                        Text(
+                            text = if (settings.alarmEnabled) {
+                                "$alarmTimeLabel IST"
+                            } else {
+                                "Would ring $alarmTimeLabel IST (currently off)"
+                            },
+                            fontFamily = MonoFontFamily,
+                            fontWeight = FontWeight.SemiBold,
+                            style = MaterialTheme.typography.titleSmall,
+                            color = if (settings.alarmEnabled) palette.accentDark else palette.inkSecondary
+                        )
+                        Text(
+                            text = "${nextPlannedAlarm.leadMinutes} min before \"${nextPlannedAlarm.block.title}\" at $classStartLabel IST",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.inkSecondary
+                        )
+                    } else {
+                        Text(
+                            text = "No upcoming classes found in the next 14 days.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.inkMuted
+                        )
+                    }
+                }
+            }
+
+            // Lead-time chips (5, 10, 15, 20, 30, 45 min)
+            Text(
+                text = "Ring before first class",
+                style = MaterialTheme.typography.titleSmall,
+                color = palette.ink
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                listOf(5, 10, 15, 20, 30, 45).forEach { min ->
+                    FilterChip(
+                        selected = settings.alarmMinutesBefore == min,
+                        onClick = {
+                            customMinutesText = min.toString()
+                            onUpdateAlarm(settings.alarmEnabled, min, settings.alarmToneUri, settings.alarmToneTitle)
+                        },
+                        label = { Text("$min min") },
+                        modifier = Modifier.testTag("alarm_lead_${min}m")
+                    )
+                }
+            }
+
+            // Custom minutes input
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = customMinutesText,
+                    onValueChange = { raw ->
+                        val digits = raw.filter { it.isDigit() }.take(3)
+                        customMinutesText = digits
+                    },
+                    label = { Text("Custom minutes (1–180)") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedButton(
+                    onClick = {
+                        val parsed = customMinutesText.toIntOrNull()?.coerceIn(1, 180)
+                        if (parsed != null) {
+                            onUpdateAlarm(settings.alarmEnabled, parsed, settings.alarmToneUri, settings.alarmToneTitle)
+                            onNotify("Alarm set to $parsed min before first class")
+                        }
+                    },
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text("Apply")
+                }
+            }
+
+            // Alarm Tune selector + System Ringtone Picker + Preview
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = palette.background,
+                border = BorderStroke(1.dp, palette.border),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.MusicNote,
+                            contentDescription = null,
+                            tint = palette.accent,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column {
+                            Text(
+                                text = "Alarm Tune",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = palette.inkMuted
+                            )
+                            Text(
+                                text = settings.alarmToneTitle.ifBlank { "Default Alarm" },
+                                style = MaterialTheme.typography.titleSmall,
+                                color = palette.ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Row {
+                        IconButton(
+                            onClick = {
+                                FirstClassAlarmManager.playAlarmSoundLoop(context, settings.alarmToneUri)
+                                onNotify("Playing alarm preview — tap Stop to silence")
+                            },
+                            modifier = Modifier.testTag("alarm_preview_play_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PlayArrow,
+                                contentDescription = "Preview alarm tune",
+                                tint = palette.accent
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                FirstClassAlarmManager.stopAlarmSound()
+                                FirstClassAlarmManager.dismissActiveAlarmNotification(context)
+                            },
+                            modifier = Modifier.testTag("alarm_preview_stop_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Stop,
+                                contentDescription = "Stop alarm tune",
+                                tint = palette.danger
+                            )
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = { showAlarmTonesDialog = true },
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Suggested Tunes")
+                }
+                OutlinedButton(
+                    onClick = {
+                        runCatching {
+                            val currentUri = settings.alarmToneUri.takeIf { it.isNotBlank() }?.let { Uri.parse(it) }
+                            val intent = Intent(RingtoneManager.ACTION_RINGTONE_PICKER).apply {
+                                putExtra(RingtoneManager.EXTRA_RINGTONE_TYPE, RingtoneManager.TYPE_ALARM)
+                                putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_DEFAULT, true)
+                                putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_SILENT, false)
+                                putExtra(RingtoneManager.EXTRA_RINGTONE_TITLE, "Choose First-Class Alarm Tune")
+                                putExtra(RingtoneManager.EXTRA_RINGTONE_EXISTING_URI, currentUri)
+                            }
+                            alarmTonePickerLauncher.launch(intent)
+                        }.onFailure {
+                            onNotify("System alarm picker unavailable on this device.")
+                        }
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Device Tones")
+                }
+            }
+
+            // Test Alarm (5 seconds) & Stop Active Alarm
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = {
+                        FirstClassAlarmManager.scheduleTestAlarm(context, settings, delaySeconds = 5)
+                        onNotify("Test alarm scheduled — rings in 5 seconds!")
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = palette.accent,
+                        contentColor = if (palette.isDark) Color(0xFF0B1120) else Color.White
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("test_first_class_alarm_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Alarm,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Test Alarm (5s)")
+                }
+                OutlinedButton(
+                    onClick = {
+                        FirstClassAlarmManager.stopAlarmSound()
+                        FirstClassAlarmManager.dismissActiveAlarmNotification(context)
+                        onNotify("Alarm stopped")
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.testTag("stop_active_alarm_button")
+                ) {
+                    Text("Stop")
+                }
+            }
+        }
+    }
+
+    if (showAlarmTonesDialog) {
+        val tones = remember(context) { FirstClassAlarmManager.loadAlarmTones(context) }
+        AlertDialog(
+            onDismissRequest = {
+                FirstClassAlarmManager.stopAlarmSound()
+                showAlarmTonesDialog = false
+            },
+            title = { Text("Suggested Alarm Tunes") },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 320.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    tones.forEach { tone: AlarmToneOption ->
+                        val selected = tone.uriString == settings.alarmToneUri
+                        Surface(
+                            onClick = {
+                                onUpdateAlarm(settings.alarmEnabled, settings.alarmMinutesBefore, tone.uriString, tone.title)
+                                FirstClassAlarmManager.playAlarmSoundLoop(context, tone.uriString)
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (selected) palette.accentSoft else palette.background,
+                            border = BorderStroke(1.dp, if (selected) palette.accent else palette.border),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = tone.title,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (selected) palette.accentDark else palette.ink,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (selected) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = "Selected",
+                                        tint = palette.accent,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        FirstClassAlarmManager.stopAlarmSound()
+                        showAlarmTonesDialog = false
+                    }
+                ) {
+                    Text("Done")
+                }
+            }
+        )
+    }
+}
+

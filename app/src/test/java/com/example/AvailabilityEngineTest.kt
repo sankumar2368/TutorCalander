@@ -241,5 +241,158 @@ class AvailabilityEngineTest {
         assertTrue(blockItems.first { it.block.id == "e1" }.hasOverlap)
         assertTrue(blockItems.first { it.block.id == "e2" }.hasOverlap)
     }
-}
 
+    @Test
+    fun excludedDatesHideOnlyCancelledOrRescheduledOccurrenceOfWeeklyBlock() {
+        val dec8 = LocalDate.of(2026, 12, 8)   // Tuesday (excluded)
+        val dec15 = LocalDate.of(2026, 12, 15) // Next Tuesday (still active)
+        val weekly = ScheduleBlock(
+            id = "w_ex",
+            title = "Weekly Physics",
+            sourceId = "src_tutela",
+            recurrenceType = RecurrenceType.WEEKLY,
+            daysOfWeek = listOf(DayOfWeek.TUESDAY),
+            startDateIso = "2026-12-01",
+            startMinuteIst = 1080,
+            endMinuteIst = 1140,
+            excludedDatesIso = listOf("2026-12-08")
+        )
+
+        assertFalse(AvailabilityEngine.occursOnDate(weekly, dec8))
+        assertTrue(AvailabilityEngine.occursOnDate(weekly, dec15))
+
+        // Booking a single class on the excluded Tuesday at the same time must NOT trigger a clash
+        val replacement = ScheduleBlock(
+            id = "s_rep",
+            title = "New Class",
+            sourceId = "src_private",
+            recurrenceType = RecurrenceType.SINGLE,
+            dateIso = "2026-12-08",
+            startMinuteIst = 1080,
+            endMinuteIst = 1140
+        )
+        assertTrue(AvailabilityEngine.detectConflicts(replacement, listOf(weekly)).isEmpty())
+    }
+
+    @Test
+    fun studentTimeZoneIdPopulatesSeasonalStudentZoneIntervalEvenOutsideDashboardZones() {
+        val winterDate = LocalDate.of(2026, 1, 15) // EST
+        val summerDate = LocalDate.of(2026, 7, 16) // EDT
+        // Dashboard only tracks IST (no secondary zones enabled)
+        val settings = TutorSettings(selectedTimeZoneIds = emptyList())
+        val block = ScheduleBlock(
+            id = "s_tz",
+            title = "Maya SAT",
+            sourceId = "src_tutela",
+            recurrenceType = RecurrenceType.SINGLE,
+            dateIso = winterDate.toString(),
+            startMinuteIst = 1140, // 7:00 PM IST
+            endMinuteIst = 1200,   // 8:00 PM IST
+            studentTimeZoneId = "America/New_York"
+        )
+
+        val winterSchedule = AvailabilityEngine.computeDaySchedule(winterDate, settings, listOf(block), emptyMap())
+        val winterItem = winterSchedule.timelineEntries.filterIsInstance<com.example.domain.TimelineEntry.BlockItem>().first()
+        assertEquals("EST", winterItem.studentZoneInterval?.seasonalAbbrev)
+        assertEquals("ET", winterItem.studentZoneInterval?.shortCode)
+
+        val summerBlock = block.copy(dateIso = summerDate.toString())
+        val summerSchedule = AvailabilityEngine.computeDaySchedule(summerDate, settings, listOf(summerBlock), emptyMap())
+        val summerItem = summerSchedule.timelineEntries.filterIsInstance<com.example.domain.TimelineEntry.BlockItem>().first()
+        assertEquals("EDT", summerItem.studentZoneInterval?.seasonalAbbrev)
+    }
+
+    @Test
+    fun clashPairsAndRangeDetectionIdentifyOverlappingDaysAndIgnoreExcludedDates() {
+        val dec14 = LocalDate.of(2026, 12, 14) // Monday
+        val dec15 = LocalDate.of(2026, 12, 15) // Tuesday
+        val dec16 = LocalDate.of(2026, 12, 16) // Wednesday (excluded on weekly)
+
+        val weekly = ScheduleBlock(
+            id = "w1",
+            title = "Weekly Math",
+            sourceId = "src_tutela",
+            recurrenceType = RecurrenceType.WEEKLY,
+            daysOfWeek = listOf(DayOfWeek.MONDAY, DayOfWeek.WEDNESDAY),
+            startDateIso = "2026-12-01",
+            startMinuteIst = 180, // 3:00 AM
+            endMinuteIst = 240,   // 4:00 AM
+            excludedDatesIso = listOf(dec16.toString())
+        )
+        val clashMon = ScheduleBlock(
+            id = "s_mon",
+            title = "SAT Overlap",
+            sourceId = "src_turito",
+            recurrenceType = RecurrenceType.SINGLE,
+            dateIso = dec14.toString(),
+            startMinuteIst = 210, // 3:30 AM
+            endMinuteIst = 270    // 4:30 AM
+        )
+        val wedSingle = clashMon.copy(id = "s_wed", dateIso = dec16.toString())
+
+        val pairsMon = AvailabilityEngine.computeClashPairs(listOf(weekly, clashMon))
+        assertEquals(1, pairsMon.size)
+        assertEquals(210 to 240, pairsMon.first().overlapStartMinuteIst to pairsMon.first().overlapEndMinuteIst)
+
+        val clashDates = AvailabilityEngine.computeClashDatesInRange(dec14, dec16, listOf(weekly, clashMon, wedSingle))
+        assertEquals(setOf(dec14), clashDates)
+        assertFalse(dec15 in clashDates)
+        assertFalse(dec16 in clashDates)
+        assertTrue(AvailabilityEngine.isCancelledOccurrence(weekly, dec16))
+    }
+
+    @Test
+    fun firstClassAlarmPicksEarliestActiveClassAndSubtractsLeadMinutes() {
+        val dec20 = LocalDate.of(2026, 12, 20)
+        val dec21 = LocalDate.of(2026, 12, 21)
+        val nowMs = TimeZoneCatalog.istDateMinuteToInstant(dec20, 720).toEpochMilli() // Dec 20 12:00 PM IST
+
+        val earlyExcluded = ScheduleBlock(
+            id = "ex",
+            title = "Cancelled 2 AM",
+            sourceId = "src_tutela",
+            recurrenceType = RecurrenceType.WEEKLY,
+            daysOfWeek = listOf(DayOfWeek.MONDAY),
+            startDateIso = "2026-12-01",
+            startMinuteIst = 120,
+            endMinuteIst = 180,
+            excludedDatesIso = listOf(dec21.toString())
+        )
+        val firstActive = ScheduleBlock(
+            id = "first",
+            title = "Math class 3 AM",
+            sourceId = "src_tutela",
+            recurrenceType = RecurrenceType.SINGLE,
+            dateIso = dec21.toString(),
+            startMinuteIst = 180, // 3:00 AM IST
+            endMinuteIst = 240
+        )
+        val laterClass = firstActive.copy(id = "later", title = "SAT 4:30 AM", startMinuteIst = 270, endMinuteIst = 330)
+
+        val settings = TutorSettings(alarmEnabled = true, alarmMinutesBefore = 15)
+        val planned = com.example.notifications.FirstClassAlarmManager.computeNextFirstClassAlarm(
+            settings = settings,
+            blocks = listOf(laterClass, earlyExcluded, firstActive),
+            nowMs = nowMs
+        )
+
+        val expectedTrigger = TimeZoneCatalog.istDateMinuteToInstant(dec21, 165).toEpochMilli() // 2:45 AM IST
+        assertEquals(dec21, planned?.dateIst)
+        assertEquals("first", planned?.block?.id)
+        assertEquals(expectedTrigger, planned?.triggerAtMs)
+    }
+
+    @Test
+    fun automaticDstTransitionLabelsDistinguishDstAndFixedTimeZones() {
+        val winterInstant = TimeZoneCatalog.istDateMinuteToInstant(LocalDate.of(2026, 1, 15), 720)
+        val summerInstant = TimeZoneCatalog.istDateMinuteToInstant(LocalDate.of(2026, 7, 15), 720)
+
+        assertFalse(TimeZoneCatalog.isDstActiveNow("America/New_York", winterInstant))
+        assertTrue(TimeZoneCatalog.isDstActiveNow("America/New_York", summerInstant))
+        assertEquals(true, TimeZoneCatalog.nextDstTransitionLabel("America/New_York", winterInstant)?.startsWith("DST starts"))
+        assertEquals(true, TimeZoneCatalog.nextDstTransitionLabel("America/New_York", summerInstant)?.startsWith("Standard starts"))
+
+        assertEquals(null, TimeZoneCatalog.nextDstTransitionLabel("Asia/Kolkata", winterInstant))
+        assertEquals(null, TimeZoneCatalog.nextDstTransitionLabel("Pacific/Honolulu", winterInstant))
+    }
+}

@@ -72,11 +72,15 @@ service cloud.firestore {
              (!('calendarIcsUrl' in data) || (data.calendarIcsUrl is string && data.calendarIcsUrl.size() <= 1000 && (data.calendarIcsUrl == '' || data.calendarIcsUrl.matches('^https://.*')))) &&
              (!('calendarLinks' in data) || (data.calendarLinks is list && data.calendarLinks.size() <= 12 && (data.calendarLinks.size() == 0 || isValidCalendarLink(data.calendarLinks[0])))) &&
              (!('lastCalendarSyncAt' in data) || (data.lastCalendarSyncAt is int && data.lastCalendarSyncAt >= 0)) &&
-             (!('themeId' in data) || data.themeId in ['DAYLIGHT_STUDIO', 'JAIPUR_TERRACOTTA', 'ROYAL_INDIGO', 'MIDNIGHT_SLATE']) &&
+             (!('themeId' in data) || data.themeId in ['DAYLIGHT_STUDIO', 'JAIPUR_TERRACOTTA', 'ROYAL_INDIGO', 'MIDNIGHT_SLATE', 'EMERALD_GARDEN', 'SAFFRON_LOTUS', 'PEACOCK_TEAL', 'OBSIDIAN_GOLD']) &&
              (!('reminderEnabled' in data) || data.reminderEnabled is bool) &&
              (!('reminderMinutesBefore' in data) || (data.reminderMinutesBefore is int && data.reminderMinutesBefore >= 1 && data.reminderMinutesBefore <= 180)) &&
              (!('reminderToneUri' in data) || (data.reminderToneUri is string && data.reminderToneUri.size() <= 512)) &&
              (!('reminderToneTitle' in data) || (data.reminderToneTitle is string && data.reminderToneTitle.size() <= 80)) &&
+             (!('alarmEnabled' in data) || data.alarmEnabled is bool) &&
+             (!('alarmMinutesBefore' in data) || (data.alarmMinutesBefore is int && data.alarmMinutesBefore >= 1 && data.alarmMinutesBefore <= 180)) &&
+             (!('alarmToneUri' in data) || (data.alarmToneUri is string && data.alarmToneUri.size() <= 512)) &&
+             (!('alarmToneTitle' in data) || (data.alarmToneTitle is string && data.alarmToneTitle.size() <= 80)) &&
              (!('autoRefreshEnabled' in data) || data.autoRefreshEnabled is bool) &&
              (!('tutorialCompleted' in data) || data.tutorialCompleted is bool) &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
@@ -137,6 +141,8 @@ service cloud.firestore {
              data.notes.size() <= 500 &&
              (!('externalEventId' in data) || data.externalEventId == null || (data.externalEventId is string && data.externalEventId.size() <= 256)) &&
              (!('syncOrigin' in data) || data.syncOrigin == null || (data.syncOrigin is string && data.syncOrigin in ['MANUAL', 'GOOGLE_CALENDAR', 'ICS_LINK'])) &&
+             (!('studentTimeZoneId' in data) || data.studentTimeZoneId == null || (data.studentTimeZoneId is string && data.studentTimeZoneId.size() <= 64)) &&
+             (!('excludedDatesIso' in data) || (data.excludedDatesIso is list && data.excludedDatesIso.size() <= 120)) &&
              data.createdAt is timestamp &&
              data.createdAt <= request.time &&
              data.updatedAt is timestamp &&
@@ -163,6 +169,8 @@ service cloud.firestore {
                          'calendarIcsUrl', 'calendarLinks', 'lastCalendarSyncAt',
                          'themeId', 'reminderEnabled', 'reminderMinutesBefore',
                          'reminderToneUri', 'reminderToneTitle',
+                         'alarmEnabled', 'alarmMinutesBefore',
+                         'alarmToneUri', 'alarmToneTitle',
                          'autoRefreshEnabled', 'tutorialCompleted',
                          'createdAt', 'updatedAt'
                        ]) &&
@@ -181,6 +189,8 @@ service cloud.firestore {
                          'calendarIcsUrl', 'calendarLinks', 'lastCalendarSyncAt',
                          'themeId', 'reminderEnabled', 'reminderMinutesBefore',
                          'reminderToneUri', 'reminderToneTitle',
+                         'alarmEnabled', 'alarmMinutesBefore',
+                         'alarmToneUri', 'alarmToneTitle',
                          'autoRefreshEnabled', 'tutorialCompleted',
                          'updatedAt'
                        ]) &&
@@ -237,7 +247,7 @@ service cloud.firestore {
                          'userId', 'title', 'sourceId', 'blockKind', 'recurrenceType',
                          'dateIso', 'daysOfWeek', 'startDateIso', 'endDateIso',
                          'startMinuteIst', 'endMinuteIst', 'notes',
-                         'externalEventId', 'syncOrigin',
+                         'externalEventId', 'syncOrigin', 'studentTimeZoneId', 'excludedDatesIso',
                          'createdAt', 'updatedAt'
                        ]) &&
                        isValidScheduleBlock(incoming(), userId) &&
@@ -253,7 +263,8 @@ service cloud.firestore {
                          'title', 'sourceId', 'blockKind', 'recurrenceType',
                          'dateIso', 'daysOfWeek', 'startDateIso', 'endDateIso',
                          'startMinuteIst', 'endMinuteIst', 'notes',
-                         'externalEventId', 'syncOrigin', 'updatedAt'
+                         'externalEventId', 'syncOrigin', 'studentTimeZoneId', 'excludedDatesIso',
+                         'updatedAt'
                        ]) &&
                        (incoming().sourceId == existing().sourceId ||
                         exists(/databases/$(database)/documents/users/$(userId)/sources/$(incoming().sourceId)));

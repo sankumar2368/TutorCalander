@@ -297,6 +297,8 @@ test("Owner can CRUD SINGLE and WEEKLY blocks referencing existing source; orpha
       startMinuteIst: 1140,
       endMinuteIst: 1260,
       notes: "",
+      studentTimeZoneId: "America/New_York",
+      excludedDatesIso: ["2026-12-09"],
       createdAt: now,
       updatedAt: now,
     })
@@ -305,7 +307,7 @@ test("Owner can CRUD SINGLE and WEEKLY blocks referencing existing source; orpha
   // List blocks succeeds for owner
   await assertSucceeds(blocksCol.get());
 
-  // Partial update succeeds (including externalEventId and syncOrigin write-back)
+  // Partial update succeeds (including externalEventId, syncOrigin, studentTimeZoneId, excludedDatesIso)
   await assertSucceeds(
     blocksCol.doc("blk_single_1").update({
       title: "Aarav — AP Calculus BC",
@@ -314,7 +316,16 @@ test("Owner can CRUD SINGLE and WEEKLY blocks referencing existing source; orpha
       notes: "Extended to 90 mins",
       externalEventId: "gcal_evt_98765",
       syncOrigin: "GOOGLE_CALENDAR",
+      studentTimeZoneId: "America/Los_Angeles",
       updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Partial update adding excluded date on weekly series succeeds
+  await assertSucceeds(
+    blocksCol.doc("blk_weekly_1").update({
+      excludedDatesIso: ["2026-12-09", "2026-12-16"],
+      updatedAt: new Date(Date.now() - 400),
     })
   );
 
@@ -334,7 +345,19 @@ test("Owner can CRUD SINGLE and WEEKLY blocks referencing existing source; orpha
       googleCalendarSyncEnabled: true,
       calendarIcsUrl: "https://calendar.google.com/calendar/ical/example/basic.ics",
       lastCalendarSyncAt: Date.now(),
+      alarmEnabled: true,
+      alarmMinutesBefore: 10,
+      alarmToneUri: "",
+      alarmToneTitle: "Default Alarm",
       updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Invalid alarmMinutesBefore rejected
+  await assertFails(
+    settingsRef.update({
+      alarmMinutesBefore: 999,
+      updatedAt: new Date(Date.now() - 400),
     })
   );
 

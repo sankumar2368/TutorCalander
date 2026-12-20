@@ -51,7 +51,7 @@
         },
         "themeId": {
           "type": "string",
-          "enum": ["DAYLIGHT_STUDIO", "JAIPUR_TERRACOTTA", "ROYAL_INDIGO", "MIDNIGHT_SLATE"],
+          "enum": ["DAYLIGHT_STUDIO", "JAIPUR_TERRACOTTA", "ROYAL_INDIGO", "MIDNIGHT_SLATE", "EMERALD_GARDEN", "SAFFRON_LOTUS", "PEACOCK_TEAL", "OBSIDIAN_GOLD"],
           "description": "Selected visual theme."
         },
         "reminderEnabled": {
@@ -69,6 +69,22 @@
         "reminderToneTitle": {
           "type": "string",
           "description": "Human-readable name of the selected notification tone."
+        },
+        "alarmEnabled": {
+          "type": "boolean",
+          "description": "Whether the automatic daily first-class alarm is enabled."
+        },
+        "alarmMinutesBefore": {
+          "type": "integer",
+          "description": "Minutes before the first class of each day to ring the alarm (1..180)."
+        },
+        "alarmToneUri": {
+          "type": "string",
+          "description": "Content URI of the selected alarm tone."
+        },
+        "alarmToneTitle": {
+          "type": "string",
+          "description": "Human-readable name of the selected alarm tone."
         },
         "autoRefreshEnabled": {
           "type": "boolean",
@@ -133,6 +149,8 @@
         "notes": { "type": "string" },
         "externalEventId": { "type": "string" },
         "syncOrigin": { "type": "string", "enum": ["MANUAL", "GOOGLE_CALENDAR", "ICS_LINK"] },
+        "studentTimeZoneId": { "type": "string", "description": "Optional per-session student IANA timezone identifier shown alongside IST." },
+        "excludedDatesIso": { "type": "array", "description": "Optional ISO dates excluded from a recurring weekly series due to single-class cancel or reschedule." },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

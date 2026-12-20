@@ -37,7 +37,8 @@ data class CalendarSyncSummary(
     val addedCount: Int,
     val updatedCount: Int,
     val removedCount: Int,
-    val totalFetched: Int
+    val totalFetched: Int,
+    val addedBlocks: List<ScheduleBlock> = emptyList()
 )
 
 class TutorCalendarRepository(
@@ -231,6 +232,10 @@ class TutorCalendarRepository(
             val cleanToneUri = settings.reminderToneUri.trim().take(512)
             val cleanToneTitle = SecurityValidator.sanitizeSingleLineText(settings.reminderToneTitle, 80)
                 .ifBlank { "Default Notification" }
+            val cleanAlarmLeadMin = settings.alarmMinutesBefore.coerceIn(1, 180)
+            val cleanAlarmToneUri = settings.alarmToneUri.trim().take(512)
+            val cleanAlarmToneTitle = SecurityValidator.sanitizeSingleLineText(settings.alarmToneTitle, 80)
+                .ifBlank { "Default Alarm" }
 
             val docRef = settingsDocRef(uid)
             val snapshot = docRef.get().await()
@@ -250,6 +255,10 @@ class TutorCalendarRepository(
                         "reminderMinutesBefore" to cleanLeadMin,
                         "reminderToneUri" to cleanToneUri,
                         "reminderToneTitle" to cleanToneTitle,
+                        "alarmEnabled" to settings.alarmEnabled,
+                        "alarmMinutesBefore" to cleanAlarmLeadMin,
+                        "alarmToneUri" to cleanAlarmToneUri,
+                        "alarmToneTitle" to cleanAlarmToneTitle,
                         "autoRefreshEnabled" to settings.autoRefreshEnabled,
                         "tutorialCompleted" to settings.tutorialCompleted,
                         "updatedAt" to FieldValue.serverTimestamp()
@@ -269,6 +278,9 @@ class TutorCalendarRepository(
                             reminderMinutesBefore = cleanLeadMin,
                             reminderToneUri = cleanToneUri,
                             reminderToneTitle = cleanToneTitle,
+                            alarmMinutesBefore = cleanAlarmLeadMin,
+                            alarmToneUri = cleanAlarmToneUri,
+                            alarmToneTitle = cleanAlarmToneTitle,
                             seededDefaults = true
                         )
                     )
@@ -362,11 +374,12 @@ class TutorCalendarRepository(
             ).map { it.toDomain() }
 
             val existingByExternalId = existingBlocks
-                .filter { !it.externalEventId.isNullOrBlank() }
-                .associateBy { it.externalEventId!! }
+                .mapNotNull { blk -> blk.externalEventId?.takeIf { it.isNotBlank() }?.let { it to blk } }
+                .toMap()
 
             val seenExternalIds = mutableSetOf<String>()
             val ops = mutableListOf<(com.google.firebase.firestore.WriteBatch) -> Unit>()
+            val addedBlocksList = mutableListOf<ScheduleBlock>()
             var added = 0
             var updated = 0
             var removed = 0
@@ -389,7 +402,9 @@ class TutorCalendarRepository(
                         id = existing.id,
                         sourceId = mergedSource,
                         blockKind = existing.blockKind,
-                        syncOrigin = existing.syncOrigin
+                        syncOrigin = existing.syncOrigin,
+                        studentTimeZoneId = existing.studentTimeZoneId,
+                        excludedDatesIso = existing.excludedDatesIso
                     )
                     val changed = existing.title != merged.title ||
                         existing.sourceId != merged.sourceId ||
@@ -409,11 +424,13 @@ class TutorCalendarRepository(
                 } else {
                     val ref = blocksColRef(uid).document()
                     val createBlock = incoming.copy(
+                        id = ref.id,
                         sourceId = resolvedSource,
                         syncOrigin = origin
                     )
                     val createMap = buildBlockWriteMap(uid, createBlock, isCreate = true)
                     ops.add { batch -> batch.set(ref, createMap) }
+                    addedBlocksList.add(createBlock)
                     added++
                 }
             }
@@ -450,13 +467,47 @@ class TutorCalendarRepository(
                     addedCount = added,
                     updatedCount = updated,
                     removedCount = removed,
-                    totalFetched = incomingEvents.size
+                    totalFetched = incomingEvents.size,
+                    addedBlocks = addedBlocksList
                 )
             )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * One-shot snapshot fetch of settings, sources, and blocks for background sync & reminder scheduling.
+     */
+    suspend fun fetchWorkspaceSnapshot(
+        userId: String
+    ): Result<Triple<TutorSettings, List<ScheduleSource>, List<ScheduleBlock>>> {
+        val path = "users/$userId"
+        return try {
+            val uid = requireUserId(userId)
+            val settingsSnap = settingsDocRef(uid).get().await()
+            val settings = parseSettingsSnapshot(settingsSnap, uid)
+
+            val sourcesSnap = sourcesColRef(uid).get().await()
+            val sources = sourcesSnap.toObjects(
+                ScheduleSource::class.java,
+                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+            ).sortedWith(compareBy<ScheduleSource> { it.sortOrder }.thenBy { it.name.lowercase() })
+
+            val blocksSnap = blocksColRef(uid).get().await()
+            val blocks = blocksSnap.toObjects(
+                ScheduleBlockDto::class.java,
+                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+            ).map { it.toDomain() }
+
+            Result.success(Triple(settings, sources, blocks))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, path)
             Result.failure(e)
         }
     }
@@ -613,6 +664,173 @@ class TutorCalendarRepository(
         }
     }
 
+    /**
+     * Cancels only a single occurrence of a manual recurring weekly block by recording
+     * [occurrenceDateIst] in its [ScheduleBlock.excludedDatesIso] list.
+     */
+    suspend fun cancelSingleOccurrenceOfWeeklyBlock(
+        userId: String,
+        weeklyBlock: ScheduleBlock,
+        occurrenceDateIst: LocalDate
+    ): Result<Unit> {
+        val path = "users/$userId/blocks/${weeklyBlock.id}"
+        return try {
+            val uid = requireUserId(userId)
+            require(weeklyBlock.id.isNotBlank()) { "Block ID is required." }
+            val updatedExcluded = (weeklyBlock.excludedDatesIso + occurrenceDateIst.toString())
+                .distinct()
+                .sorted()
+                .takeLast(120)
+            blocksColRef(uid).document(weeklyBlock.id).update(
+                mapOf(
+                    "excludedDatesIso" to updatedExcluded,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Cancels a manual recurring weekly series from [fromDateIst] onward.
+     * Preserves past classes before [fromDateIst] for accurate stats; deletes the series if no past classes remain.
+     */
+    suspend fun cancelUpcomingWeeklySeriesFromDate(
+        userId: String,
+        weeklyBlock: ScheduleBlock,
+        fromDateIst: LocalDate
+    ): Result<Unit> {
+        val path = "users/$userId/blocks/${weeklyBlock.id}"
+        return try {
+            val uid = requireUserId(userId)
+            require(weeklyBlock.id.isNotBlank()) { "Block ID is required." }
+            val seriesStart = weeklyBlock.startDateIso?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+            if (seriesStart != null && fromDateIst.isAfter(seriesStart)) {
+                val cutoff = fromDateIst.minusDays(1).toString()
+                blocksColRef(uid).document(weeklyBlock.id).update(
+                    mapOf(
+                        "endDateIso" to cutoff,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            } else {
+                blocksColRef(uid).document(weeklyBlock.id).delete().await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Atomically reschedules ONLY ONE class of a manual recurring weekly block:
+     * excludes [occurrenceDateIst] from [originalWeekly] and creates [rescheduledSingle] in a single WriteBatch.
+     */
+    suspend fun rescheduleSingleOccurrenceOfWeeklyBlock(
+        userId: String,
+        originalWeekly: ScheduleBlock,
+        occurrenceDateIst: LocalDate,
+        rescheduledSingle: ScheduleBlock
+    ): Result<String> {
+        val path = "users/$userId/blocks/${originalWeekly.id}"
+        return try {
+            val uid = requireUserId(userId)
+            require(originalWeekly.id.isNotBlank()) { "Original block ID is required." }
+            val cleanSingle = rescheduledSingle.copy(
+                id = "",
+                recurrenceType = RecurrenceType.SINGLE,
+                syncOrigin = SyncOrigin.MANUAL,
+                externalEventId = null,
+                excludedDatesIso = emptyList()
+            )
+            validateBlockInputs(cleanSingle)
+            val updatedExcluded = (originalWeekly.excludedDatesIso + occurrenceDateIst.toString())
+                .distinct()
+                .sorted()
+                .takeLast(120)
+
+            val newDocRef = blocksColRef(uid).document()
+            val batch = db.batch()
+            batch.update(
+                blocksColRef(uid).document(originalWeekly.id),
+                mapOf(
+                    "excludedDatesIso" to updatedExcluded,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            )
+            batch.set(newDocRef, buildBlockWriteMap(uid, cleanSingle, isCreate = true))
+            batch.commit().await()
+            Result.success(newDocRef.id)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Atomically reschedules an entire upcoming manual weekly series starting from [fromDateIst].
+     * If earlier classes already occurred before [fromDateIst], caps the old series at [fromDateIst] - 1 day
+     * and creates the updated upcoming series; otherwise updates the existing series in place.
+     */
+    suspend fun rescheduleUpcomingWeeklySeries(
+        userId: String,
+        originalWeekly: ScheduleBlock,
+        fromDateIst: LocalDate,
+        updatedSeries: ScheduleBlock
+    ): Result<Unit> {
+        val path = "users/$userId/blocks/${originalWeekly.id}"
+        return try {
+            val uid = requireUserId(userId)
+            require(originalWeekly.id.isNotBlank()) { "Original block ID is required." }
+            val cleanSeries = updatedSeries.copy(
+                recurrenceType = RecurrenceType.WEEKLY,
+                syncOrigin = SyncOrigin.MANUAL
+            )
+            validateBlockInputs(cleanSeries)
+
+            val seriesStart = originalWeekly.startDateIso?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+            if (seriesStart != null && fromDateIst.isAfter(seriesStart)) {
+                val cutoff = fromDateIst.minusDays(1).toString()
+                val newSeries = cleanSeries.copy(
+                    id = "",
+                    startDateIso = cleanSeries.startDateIso ?: fromDateIst.toString(),
+                    externalEventId = null,
+                    excludedDatesIso = emptyList()
+                )
+                val newRef = blocksColRef(uid).document()
+                val batch = db.batch()
+                batch.update(
+                    blocksColRef(uid).document(originalWeekly.id),
+                    mapOf(
+                        "endDateIso" to cutoff,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+                batch.set(newRef, buildBlockWriteMap(uid, newSeries, isCreate = true))
+                batch.commit().await()
+            } else {
+                val payload = buildBlockWriteMap(uid, cleanSeries.copy(id = originalWeekly.id), isCreate = false)
+                blocksColRef(uid).document(originalWeekly.id).update(payload).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
     private fun validateBlockInputs(block: ScheduleBlock) {
         val title = SecurityValidator.sanitizeSingleLineText(block.title, 120)
         require(title.length in 1..120) { "Title must be 1–120 characters." }
@@ -657,6 +875,20 @@ class TutorCalendarRepository(
         if (!block.externalEventId.isNullOrBlank()) {
             raw["externalEventId"] = block.externalEventId.take(256)
         }
+        val cleanStudentTz = block.studentTimeZoneId?.trim()?.takeIf { it.isNotBlank() && it != PRIMARY_TIME_ZONE_ID }?.take(64)
+        if (cleanStudentTz != null) {
+            raw["studentTimeZoneId"] = cleanStudentTz
+        } else if (!isCreate) {
+            raw["studentTimeZoneId"] = FieldValue.delete()
+        }
+        val cleanExcluded = block.excludedDatesIso
+            .filter { it.length == 10 }
+            .distinct()
+            .sorted()
+            .takeLast(120)
+        if (cleanExcluded.isNotEmpty() || !isCreate) {
+            raw["excludedDatesIso"] = cleanExcluded
+        }
         if (isCreate) {
             raw["userId"] = uid
             raw["createdAt"] = FieldValue.serverTimestamp()
@@ -700,6 +932,10 @@ class TutorCalendarRepository(
             "reminderMinutesBefore" to settings.reminderMinutesBefore.coerceIn(1, 180),
             "reminderToneUri" to settings.reminderToneUri.take(512),
             "reminderToneTitle" to settings.reminderToneTitle.ifBlank { "Default Notification" }.take(80),
+            "alarmEnabled" to settings.alarmEnabled,
+            "alarmMinutesBefore" to settings.alarmMinutesBefore.coerceIn(1, 180),
+            "alarmToneUri" to settings.alarmToneUri.take(512),
+            "alarmToneTitle" to settings.alarmToneTitle.ifBlank { "Default Alarm" }.take(80),
             "autoRefreshEnabled" to settings.autoRefreshEnabled,
             "tutorialCompleted" to settings.tutorialCompleted,
             "createdAt" to FieldValue.serverTimestamp(),
@@ -829,6 +1065,10 @@ class TutorCalendarRepository(
             reminderMinutesBefore = (data["reminderMinutesBefore"] as? Number)?.toInt()?.coerceIn(1, 180) ?: 5,
             reminderToneUri = data["reminderToneUri"] as? String ?: "",
             reminderToneTitle = (data["reminderToneTitle"] as? String)?.takeIf { it.isNotBlank() } ?: "Default Notification",
+            alarmEnabled = data["alarmEnabled"] as? Boolean ?: false,
+            alarmMinutesBefore = (data["alarmMinutesBefore"] as? Number)?.toInt()?.coerceIn(1, 180) ?: 15,
+            alarmToneUri = data["alarmToneUri"] as? String ?: "",
+            alarmToneTitle = (data["alarmToneTitle"] as? String)?.takeIf { it.isNotBlank() } ?: "Default Alarm",
             autoRefreshEnabled = data["autoRefreshEnabled"] as? Boolean ?: true,
             tutorialCompleted = data["tutorialCompleted"] as? Boolean ?: false,
             createdAt = snapshot.getTimestamp("createdAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE),
