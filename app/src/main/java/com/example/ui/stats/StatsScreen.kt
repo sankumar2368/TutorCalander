@@ -78,6 +78,7 @@ import com.example.model.ScheduleSource
 import com.example.model.TutorSettings
 import com.example.ui.components.MandanaPageBackground
 import com.example.ui.components.MandanaStampStrip
+import com.example.ui.components.NotificationBellButton
 import com.example.ui.theme.LocalTutorPalette
 import com.example.ui.theme.parseHexColor
 import java.time.LocalDate
@@ -97,7 +98,9 @@ fun StatsScreen(
     blocks: List<ScheduleBlock>,
     todayIst: LocalDate,
     onOpenSearch: () -> Unit,
-    onOpenShare: () -> Unit
+    onOpenShare: () -> Unit,
+    unreadNotificationCount: Int = 0,
+    onOpenNotificationsLog: () -> Unit = {}
 ) {
     val palette = LocalTutorPalette.current
     val sourcesById = remember(sources) { sources.associateBy { it.id } }
@@ -161,6 +164,10 @@ fun StatsScreen(
                                 tint = palette.ink
                             )
                         }
+                        NotificationBellButton(
+                            unreadCount = unreadNotificationCount,
+                            onClick = onOpenNotificationsLog
+                        )
                         IconButton(
                             onClick = onOpenShare,
                             modifier = Modifier.testTag("share_availability_top_button")
@@ -187,7 +194,7 @@ fun StatsScreen(
             LazyColumn(
                 modifier = Modifier
                     .fillMaxSize()
-                    .widthIn(max = 680.dp)
+                    .widthIn(max = 1040.dp)
                     .align(Alignment.TopCenter),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)

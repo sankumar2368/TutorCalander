@@ -88,8 +88,13 @@ import com.example.model.ScheduleBlock
 import com.example.model.ScheduleSource
 import com.example.model.SyncOrigin
 import com.example.model.TutorSettings
+import com.example.domain.SessionLiveStatus
+import com.example.domain.SessionOccurrenceKey
 import com.example.ui.components.MandanaPageBackground
 import com.example.ui.components.MandanaStampStrip
+import com.example.ui.components.NotificationBellButton
+import com.example.ui.components.SessionDateStamp
+import com.example.ui.components.SessionStatusPill
 import com.example.ui.theme.LocalTutorPalette
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.parseHexColor
@@ -100,8 +105,10 @@ import java.time.DayOfWeek
 import java.time.Instant
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
-import java.time.temporal.TemporalAdjusters
 import java.util.Locale
+
+private val MONTH_YEAR_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("MMMM yyyy", Locale.US)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -120,6 +127,8 @@ fun DashboardScreen(
     onOpenSettings: () -> Unit,
     onOpenSearch: () -> Unit,
     onOpenShareAvailability: () -> Unit,
+    unreadNotificationCount: Int = 0,
+    onOpenNotificationsLog: () -> Unit = {},
     onConnectOrSyncGoogleCalendar: () -> Unit,
     onSyncAllCalendars: () -> Unit,
     onPullToRefresh: () -> Unit = {},
@@ -132,9 +141,12 @@ fun DashboardScreen(
     val palette = LocalTutorPalette.current
     val activeZoneIds = remember(data.settings) { data.settings.activeDashboardZoneIds() }
     val monthTitle = remember(data.selectedDateIst) {
-        data.selectedDateIst.format(DateTimeFormatter.ofPattern("MMMM yyyy", Locale.US))
+        data.selectedDateIst.format(MONTH_YEAR_FORMATTER)
     }
     val sourcesById = remember(data.sources) { data.sources.associateBy { it.id } }
+    val (liveKeys, nextUpcomingKey) = remember(data.blocks, nowInstant) {
+        AvailabilityEngine.computeLiveAndUpcomingKeys(data.blocks, nowInstant)
+    }
 
     val filteredEntries = remember(data.daySchedule.timelineEntries, data.filter) {
         when (val f = data.filter) {
@@ -187,6 +199,10 @@ fun DashboardScreen(
                                 tint = palette.ink
                             )
                         }
+                        NotificationBellButton(
+                            unreadCount = unreadNotificationCount,
+                            onClick = onOpenNotificationsLog
+                        )
                         // Exact same top-right Share Availability button position as MonthCalendarScreen
                         Surface(
                             onClick = onOpenShareAvailability,
@@ -256,7 +272,7 @@ fun DashboardScreen(
                 onRefresh = onPullToRefresh,
                 modifier = Modifier
                     .fillMaxSize()
-                    .widthIn(max = 880.dp)
+                    .widthIn(max = 1040.dp)
             ) {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
@@ -271,23 +287,11 @@ fun DashboardScreen(
                     )
                 }
 
-                // 1b. Google Calendar Two-Way Sync + Multiple Links Strip
-                item(key = "calendar_sync_strip") {
-                    CalendarSyncStatusCard(
-                        settings = data.settings,
-                        googleTagName = sourcesById[data.settings.googleCalendarSourceId]?.name ?: "Google Calendar",
-                        isSyncing = isSyncingCalendar,
-                        isGoogleAuthorized = isGoogleCalendarAuthorized,
-                        onConnectOrSyncGoogle = onConnectOrSyncGoogleCalendar,
-                        onSyncAllCalendars = onSyncAllCalendars,
-                        onOpenCalendarSettings = onOpenSettings
-                    )
-                }
-
-                // 2. Week Strip Selector
+                // 2. Week Strip Selector (Calendar link status moved to Settings tab)
                 item(key = "week_strip") {
                     WeekSelectorCard(
                         selectedDateIst = data.selectedDateIst,
+                        weekStartDay = data.settings.weekStartDay,
                         blocks = data.blocks,
                         onSelectDate = onSelectDate,
                         onShiftWeek = onShiftWeek,
@@ -334,6 +338,8 @@ fun DashboardScreen(
                             activeZoneIds = activeZoneIds,
                             entries = filteredEntries,
                             workingHoursEnabled = data.daySchedule.workingHoursEnabled,
+                            liveKeys = liveKeys,
+                            nextUpcomingKey = nextUpcomingKey,
                             onTapAvailableSlot = onTapAvailableSlot,
                             onTapBlock = onTapBlock
                         )
@@ -364,12 +370,22 @@ fun DashboardScreen(
                                     slot = entry,
                                     onClick = { onTapAvailableSlot(entry.startMinuteIst, entry.endMinuteIst) }
                                 )
-                                is TimelineEntry.BlockItem -> ScheduleBlockCard(
-                                    item = entry,
-                                    onClick = { onTapBlock(entry.block) },
-                                    onReschedule = { onRescheduleBlock(entry.block, data.selectedDateIst) },
-                                    onCancel = { onCancelBlock(entry.block, data.selectedDateIst) }
-                                )
+                                is TimelineEntry.BlockItem -> {
+                                    val status = AvailabilityEngine.sessionLiveStatus(
+                                        block = entry.block,
+                                        dateIst = data.selectedDateIst,
+                                        liveKeys = liveKeys,
+                                        nextUpcomingKey = nextUpcomingKey
+                                    )
+                                    ScheduleBlockCard(
+                                        item = entry,
+                                        dateIst = data.selectedDateIst,
+                                        liveStatus = status,
+                                        onClick = { onTapBlock(entry.block) },
+                                        onReschedule = { onRescheduleBlock(entry.block, data.selectedDateIst) },
+                                        onCancel = { onCancelBlock(entry.block, data.selectedDateIst) }
+                                    )
+                                }
                             }
                         }
                     }
@@ -706,6 +722,7 @@ private fun CalendarSyncStatusCard(
 @Composable
 private fun WeekSelectorCard(
     selectedDateIst: LocalDate,
+    weekStartDay: DayOfWeek,
     blocks: List<ScheduleBlock>,
     onSelectDate: (LocalDate) -> Unit,
     onShiftWeek: (Long) -> Unit,
@@ -713,10 +730,11 @@ private fun WeekSelectorCard(
 ) {
     val palette = LocalTutorPalette.current
     val todayIst = remember { LocalDate.now(TimeZoneCatalog.IST_ZONE) }
-    val weekStart = remember(selectedDateIst) {
-        selectedDateIst.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
+    val weekStart = remember(selectedDateIst, weekStartDay) {
+        AvailabilityEngine.weekStartFor(selectedDateIst, weekStartDay)
     }
     val weekDays = remember(weekStart) { (0L..6L).map { weekStart.plusDays(it) } }
+    val indexedBlocks = remember(blocks) { AvailabilityEngine.indexBlocks(blocks) }
 
     Card(
         modifier = Modifier
@@ -785,8 +803,8 @@ private fun WeekSelectorCard(
                 weekDays.forEach { day ->
                     val isSelected = day == selectedDateIst
                     val isToday = day == todayIst
-                    val dayBlocks = remember(day, blocks) {
-                        blocks.filter { AvailabilityEngine.occursOnDate(it, day) }
+                    val dayBlocks = remember(day, indexedBlocks) {
+                        indexedBlocks.blocksOnDate(day)
                     }
                     val hasBlocks = dayBlocks.isNotEmpty()
                     val hasClash = remember(dayBlocks) {
@@ -1282,6 +1300,8 @@ private fun AvailableSlotCard(
 @Composable
 private fun ScheduleBlockCard(
     item: TimelineEntry.BlockItem,
+    dateIst: LocalDate,
+    liveStatus: SessionLiveStatus,
     onClick: () -> Unit,
     onReschedule: () -> Unit,
     onCancel: () -> Unit
@@ -1356,6 +1376,10 @@ private fun ScheduleBlockCard(
                             )
                         }
 
+                        if (liveStatus != SessionLiveStatus.NONE) {
+                            SessionStatusPill(status = liveStatus)
+                        }
+
                         if (item.hasOverlap) {
                             Surface(
                                 shape = RoundedCornerShape(8.dp),
@@ -1407,12 +1431,18 @@ private fun ScheduleBlockCard(
                         }
                     }
 
-                    Text(
-                        text = duration,
-                        fontFamily = MonoFontFamily,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = palette.inkMuted
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        SessionDateStamp(date = dateIst)
+                        Text(
+                            text = duration,
+                            fontFamily = MonoFontFamily,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.inkMuted
+                        )
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(6.dp))
@@ -1574,6 +1604,8 @@ private fun MultiZoneAvailabilityTable(
     activeZoneIds: List<String>,
     entries: List<TimelineEntry>,
     workingHoursEnabled: Boolean,
+    liveKeys: Set<SessionOccurrenceKey>,
+    nextUpcomingKey: SessionOccurrenceKey?,
     onTapAvailableSlot: (Int, Int) -> Unit,
     onTapBlock: (ScheduleBlock) -> Unit
 ) {
@@ -1691,13 +1723,28 @@ private fun MultiZoneAvailabilityTable(
                                 }
                                 is TimelineEntry.BlockItem -> {
                                     val srcColor = parseHexColor(entry.source?.colorHex ?: "#2563EB", palette.accent)
-                                    Text(
-                                        text = (entry.source?.name ?: "Blocked") + if (entry.hasOverlap) " · CLASH" else "",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = if (entry.hasOverlap) palette.conflict else srcColor,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                                    val rowStatus = AvailabilityEngine.sessionLiveStatus(
+                                        block = entry.block,
+                                        dateIst = dateIst,
+                                        liveKeys = liveKeys,
+                                        nextUpcomingKey = nextUpcomingKey
                                     )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Text(
+                                            text = (entry.source?.name ?: "Blocked") + if (entry.hasOverlap) " · CLASH" else "",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = if (entry.hasOverlap) palette.conflict else srcColor,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
+                                        if (rowStatus != SessionLiveStatus.NONE) {
+                                            SessionStatusPill(status = rowStatus, compact = true)
+                                        }
+                                    }
                                     Text(
                                         text = entry.block.title,
                                         style = MaterialTheme.typography.bodySmall,

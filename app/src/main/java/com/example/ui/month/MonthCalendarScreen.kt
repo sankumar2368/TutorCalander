@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
@@ -68,6 +69,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.domain.AvailabilityEngine
+import com.example.domain.SessionLiveStatus
 import com.example.domain.TimeZoneCatalog
 import com.example.domain.TimelineEntry
 import com.example.model.RecurrenceType
@@ -75,20 +77,27 @@ import com.example.model.ScheduleBlock
 import com.example.model.ScheduleSource
 import com.example.ui.components.MandanaPageBackground
 import com.example.ui.components.MandanaStampStrip
+import com.example.ui.components.NotificationBellButton
+import com.example.ui.components.SessionDateStamp
+import com.example.ui.components.SessionStatusPill
 import com.example.ui.theme.LocalTutorPalette
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.parseHexColor
 import com.example.viewmodel.TutorWorkspaceData
 import java.time.DayOfWeek
+import java.time.Instant
 import java.time.LocalDate
 import java.time.YearMonth
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
+private val MONTH_TITLE_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("MMMM yyyy", Locale.US)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MonthCalendarScreen(
     data: TutorWorkspaceData,
+    nowInstant: Instant = Instant.now(),
     isPullRefreshing: Boolean = false,
     snackbarHostState: SnackbarHostState,
     onSelectDate: (LocalDate) -> Unit,
@@ -97,6 +106,8 @@ fun MonthCalendarScreen(
     onOpenDayViewForSelectedDate: () -> Unit,
     onOpenSearch: () -> Unit,
     onOpenShareAvailability: () -> Unit,
+    unreadNotificationCount: Int = 0,
+    onOpenNotificationsLog: () -> Unit = {},
     onPullToRefresh: () -> Unit = {},
     onAddBlock: () -> Unit,
     onTapBlock: (ScheduleBlock) -> Unit,
@@ -104,15 +115,24 @@ fun MonthCalendarScreen(
     onCancelBlock: (ScheduleBlock, LocalDate) -> Unit = { _, _ -> }
 ) {
     val palette = LocalTutorPalette.current
-    val todayIst = remember { LocalDate.now(TimeZoneCatalog.IST_ZONE) }
+    val todayIst = remember(nowInstant) { nowInstant.atZone(TimeZoneCatalog.IST_ZONE).toLocalDate() }
     val monthTitle = remember(data.visibleMonth) {
-        data.visibleMonth.atDay(1).format(DateTimeFormatter.ofPattern("MMMM yyyy", Locale.US))
+        data.visibleMonth.atDay(1).format(MONTH_TITLE_FMT)
     }
     val sourcesById = remember(data.sources) { data.sources.associateBy { it.id } }
+    val weekStartDay = data.settings.weekStartDay
+    val weekdayHeaders = remember(weekStartDay) {
+        AvailabilityEngine.weekdayOrderFrom(weekStartDay).map { d ->
+            d.name.take(3).lowercase(Locale.US).replaceFirstChar { it.uppercase() }
+        }
+    }
+    val (liveKeys, nextUpcomingKey) = remember(data.blocks, nowInstant) {
+        AvailabilityEngine.computeLiveAndUpcomingKeys(data.blocks, nowInstant)
+    }
 
-    // Precompute month cells (leading blanks + days of month) and per-day block counts/colors
-    val monthGridRows = remember(data.visibleMonth) {
-        buildMonthCalendarGrid(data.visibleMonth)
+    // Precompute month cells (leading blanks + days of month) using configured week start day
+    val monthGridRows = remember(data.visibleMonth, weekStartDay) {
+        buildMonthCalendarGrid(data.visibleMonth, weekStartDay)
     }
 
     // Pre-index single blocks by dateIso for O(1) lookup per day in month (fast scrolling/switching)
@@ -197,6 +217,10 @@ fun MonthCalendarScreen(
                                 tint = palette.ink
                             )
                         }
+                        NotificationBellButton(
+                            unreadCount = unreadNotificationCount,
+                            onClick = onOpenNotificationsLog
+                        )
                         // Identical position & visual styling as Day screen Share Availability button
                         Surface(
                             onClick = onOpenShareAvailability,
@@ -264,23 +288,18 @@ fun MonthCalendarScreen(
             PullToRefreshBox(
                 isRefreshing = isPullRefreshing,
                 onRefresh = onPullToRefresh,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .widthIn(max = 880.dp)
+                modifier = Modifier.fillMaxSize()
             ) {
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 96.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                // Full Month Calendar Card
-                item(key = "month_grid_card") {
-                    Card(
-                        shape = RoundedCornerShape(20.dp),
-                        colors = CardDefaults.cardColors(containerColor = palette.surface),
-                        border = BorderStroke(1.dp, palette.border)
-                    ) {
-                        Column(modifier = Modifier.padding(14.dp)) {
+                BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                    val isTabletSplit = maxWidth >= 760.dp
+
+                    val monthGridCardContent: @Composable () -> Unit = {
+                        Card(
+                            shape = RoundedCornerShape(20.dp),
+                            colors = CardDefaults.cardColors(containerColor = palette.surface),
+                            border = BorderStroke(1.dp, palette.border)
+                        ) {
+                            Column(modifier = Modifier.padding(14.dp)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -332,9 +351,9 @@ fun MonthCalendarScreen(
 
                             Spacer(modifier = Modifier.height(6.dp))
 
-                            // Weekday headers (Mon - Sun)
+                            // Weekday headers following configured weekStartDay
                             Row(modifier = Modifier.fillMaxWidth()) {
-                                listOf("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun").forEach { dayLabel ->
+                                weekdayHeaders.forEach { dayLabel ->
                                     Text(
                                         text = dayLabel,
                                         style = MaterialTheme.typography.labelMedium,
@@ -445,71 +464,68 @@ fun MonthCalendarScreen(
                             }
                         }
                     }
-                }
+                    }
 
-                // Selected Day Summary Strip
-                item(key = "selected_day_summary") {
-                    Card(
-                        shape = RoundedCornerShape(18.dp),
-                        colors = CardDefaults.cardColors(containerColor = palette.surface),
-                        border = BorderStroke(1.dp, palette.border)
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                    val selectedDaySummaryCard: @Composable () -> Unit = {
+                        Card(
+                            shape = RoundedCornerShape(18.dp),
+                            colors = CardDefaults.cardColors(containerColor = palette.surface),
+                            border = BorderStroke(1.dp, palette.border)
                         ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = TimeZoneCatalog.formatDateHeading(data.selectedDateIst),
-                                        style = MaterialTheme.typography.titleMedium,
-                                        color = palette.ink
-                                    )
-                                    Text(
-                                        text = "${selectedDayBlocks.size} blocked · ${AvailabilityEngine.formatDurationHours(data.daySchedule.totalBlockedMinutes)} busy · ${AvailabilityEngine.formatDurationHours(data.daySchedule.availableMinutes)} open",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = palette.inkSecondary
-                                    )
-                                }
-                                Surface(
-                                    onClick = onOpenDayViewForSelectedDate,
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = palette.accentSoft,
-                                    border = BorderStroke(1.dp, palette.accentBorder),
-                                    modifier = Modifier.testTag("month_open_day_view_button")
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
+                                    Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = "Day View",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = palette.accentDark
+                                            text = TimeZoneCatalog.formatDateHeading(data.selectedDateIst),
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = palette.ink
                                         )
-                                        Spacer(modifier = Modifier.width(4.dp))
-                                        Icon(
-                                            imageVector = Icons.Rounded.OpenInNew,
-                                            contentDescription = "Open in Day View",
-                                            tint = palette.accentDark,
-                                            modifier = Modifier.size(14.dp)
+                                        Text(
+                                            text = "${selectedDayBlocks.size} blocked · ${AvailabilityEngine.formatDurationHours(data.daySchedule.totalBlockedMinutes)} busy · ${AvailabilityEngine.formatDurationHours(data.daySchedule.availableMinutes)} open",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = palette.inkSecondary
                                         )
+                                    }
+                                    Surface(
+                                        onClick = onOpenDayViewForSelectedDate,
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = palette.accentSoft,
+                                        border = BorderStroke(1.dp, palette.accentBorder),
+                                        modifier = Modifier.testTag("month_open_day_view_button")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = "Day View",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = palette.accentDark
+                                            )
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Icon(
+                                                imageVector = Icons.Rounded.OpenInNew,
+                                                contentDescription = "Open in Day View",
+                                                tint = palette.accentDark,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                }
 
-                // Selected Day Clash Alert Banner (when overlapping sessions exist on this date)
-                if (data.daySchedule.clashPairs.isNotEmpty()) {
-                    item(key = "month_clash_banner") {
+                    val selectedDayClashCard: @Composable () -> Unit = {
                         Card(
                             shape = RoundedCornerShape(16.dp),
                             colors = CardDefaults.cardColors(containerColor = palette.conflictSoft),
@@ -549,11 +565,8 @@ fun MonthCalendarScreen(
                             }
                         }
                     }
-                }
 
-                // Selected Day Blocked Events List
-                if (selectedDayBlocks.isEmpty()) {
-                    item(key = "month_no_blocks") {
+                    val emptyDayCard: @Composable () -> Unit = {
                         Card(
                             shape = RoundedCornerShape(16.dp),
                             colors = CardDefaults.cardColors(containerColor = palette.surface),
@@ -591,19 +604,96 @@ fun MonthCalendarScreen(
                             }
                         }
                     }
-                } else {
-                    items(
-                        items = selectedDayBlocks,
-                        key = { "mblk_${it.block.id}_${it.startMinuteIst}" }
-                    ) { item ->
-                        MonthDayBlockRow(
-                            item = item,
-                            onClick = { onTapBlock(item.block) },
-                            onReschedule = { onRescheduleBlock(item.block, data.selectedDateIst) },
-                            onCancel = { onCancelBlock(item.block, data.selectedDateIst) }
-                        )
+
+                    if (isTabletSplit) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            horizontalArrangement = Arrangement.spacedBy(16.dp)
+                        ) {
+                            Box(modifier = Modifier.weight(1.05f)) {
+                                monthGridCardContent()
+                            }
+                            LazyColumn(
+                                modifier = Modifier
+                                    .weight(0.95f)
+                                    .fillMaxHeight(),
+                                contentPadding = PaddingValues(bottom = 96.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                item(key = "selected_day_summary") { selectedDaySummaryCard() }
+                                if (data.daySchedule.clashPairs.isNotEmpty()) {
+                                    item(key = "month_clash_banner") { selectedDayClashCard() }
+                                }
+                                if (selectedDayBlocks.isEmpty()) {
+                                    item(key = "month_no_blocks") { emptyDayCard() }
+                                } else {
+                                    items(
+                                        items = selectedDayBlocks,
+                                        key = { "mblk_${it.block.id}_${it.startMinuteIst}" }
+                                    ) { item ->
+                                        val status = AvailabilityEngine.sessionLiveStatus(
+                                            block = item.block,
+                                            dateIst = data.selectedDateIst,
+                                            liveKeys = liveKeys,
+                                            nextUpcomingKey = nextUpcomingKey
+                                        )
+                                        MonthDayBlockRow(
+                                            item = item,
+                                            dateIst = data.selectedDateIst,
+                                            liveStatus = status,
+                                            onClick = { onTapBlock(item.block) },
+                                            onReschedule = { onRescheduleBlock(item.block, data.selectedDateIst) },
+                                            onCancel = { onCancelBlock(item.block, data.selectedDateIst) }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.TopCenter
+                        ) {
+                            LazyColumn(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .widthIn(max = 760.dp),
+                                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 96.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                item(key = "month_grid_card") { monthGridCardContent() }
+                                item(key = "selected_day_summary") { selectedDaySummaryCard() }
+                                if (data.daySchedule.clashPairs.isNotEmpty()) {
+                                    item(key = "month_clash_banner") { selectedDayClashCard() }
+                                }
+                                if (selectedDayBlocks.isEmpty()) {
+                                    item(key = "month_no_blocks") { emptyDayCard() }
+                                } else {
+                                    items(
+                                        items = selectedDayBlocks,
+                                        key = { "mblk_${it.block.id}_${it.startMinuteIst}" }
+                                    ) { item ->
+                                        val status = AvailabilityEngine.sessionLiveStatus(
+                                            block = item.block,
+                                            dateIst = data.selectedDateIst,
+                                            liveKeys = liveKeys,
+                                            nextUpcomingKey = nextUpcomingKey
+                                        )
+                                        MonthDayBlockRow(
+                                            item = item,
+                                            dateIst = data.selectedDateIst,
+                                            liveStatus = status,
+                                            onClick = { onTapBlock(item.block) },
+                                            onReschedule = { onRescheduleBlock(item.block, data.selectedDateIst) },
+                                            onCancel = { onCancelBlock(item.block, data.selectedDateIst) }
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
-                }
                 }
             }
         }
@@ -742,6 +832,8 @@ private fun MonthDateCell(
 @Composable
 private fun MonthDayBlockRow(
     item: TimelineEntry.BlockItem,
+    dateIst: LocalDate,
+    liveStatus: SessionLiveStatus,
     onClick: () -> Unit,
     onReschedule: () -> Unit,
     onCancel: () -> Unit
@@ -789,6 +881,10 @@ private fun MonthDayBlockRow(
                         color = sourceColor,
                         fontWeight = FontWeight.SemiBold
                     )
+                    if (liveStatus != SessionLiveStatus.NONE) {
+                        SessionStatusPill(status = liveStatus, compact = true)
+                    }
+                    SessionDateStamp(date = dateIst)
                     if (item.block.recurrenceType == RecurrenceType.WEEKLY) {
                         Icon(
                             imageVector = Icons.Rounded.Repeat,
@@ -930,10 +1026,12 @@ private fun MonthDayBlockRow(
     }
 }
 
-private fun buildMonthCalendarGrid(yearMonth: YearMonth): List<List<LocalDate?>> {
+private fun buildMonthCalendarGrid(
+    yearMonth: YearMonth,
+    weekStartDay: DayOfWeek
+): List<List<LocalDate?>> {
     val firstOfMonth = yearMonth.atDay(1)
-    // Monday = 1 -> 0 leading blanks; Sunday = 7 -> 6 leading blanks
-    val leadingBlanks = (firstOfMonth.dayOfWeek.value - DayOfWeek.MONDAY.value + 7) % 7
+    val leadingBlanks = (firstOfMonth.dayOfWeek.value - weekStartDay.value + 7) % 7
     val totalDays = yearMonth.lengthOfMonth()
     val cells = mutableListOf<LocalDate?>()
     repeat(leadingBlanks) { cells.add(null) }

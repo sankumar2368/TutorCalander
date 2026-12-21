@@ -75,7 +75,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.material.icons.rounded.CalendarMonth
+import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.SystemUpdate
 import com.example.domain.TimeZoneCatalog
+import com.example.model.AppReleaseInfo
 import com.example.model.AppThemeId
 import com.example.model.CalendarLinkConfig
 import com.example.model.ScheduleBlock
@@ -91,6 +95,7 @@ import com.example.ui.theme.LocalTutorPalette
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.paletteForTheme
 import com.example.ui.theme.parseHexColor
+import java.time.DayOfWeek
 import java.time.Instant
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -1843,4 +1848,310 @@ fun FirstClassAlarmCard(
         )
     }
 }
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun WeekStartDayCard(
+    selectedDay: DayOfWeek,
+    onSelectDay: (DayOfWeek) -> Unit
+) {
+    val palette = LocalTutorPalette.current
+    Card(
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = palette.surface),
+        border = BorderStroke(1.dp, palette.border)
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.CalendarMonth,
+                    contentDescription = null,
+                    tint = palette.accent,
+                    modifier = Modifier.size(20.dp)
+                )
+                Column {
+                    Text(
+                        text = "Week Starts On",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = palette.ink
+                    )
+                    Text(
+                        text = "Applies to Day strip, Week grid, Month calendar, and Working Hours order.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.inkMuted
+                    )
+                }
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                DayOfWeek.entries.forEach { day ->
+                    val shortLabel = day.name.take(3).lowercase(Locale.US)
+                        .replaceFirstChar { it.uppercase() }
+                    FilterChip(
+                        selected = day == selectedDay,
+                        onClick = { onSelectDay(day) },
+                        label = {
+                            Text(
+                                text = shortLabel,
+                                fontWeight = if (day == selectedDay) FontWeight.Bold else FontWeight.Normal
+                            )
+                        },
+                        modifier = Modifier.testTag("week_start_day_${day.name.lowercase()}")
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun AppUpdateCard(
+    autoUpdateEnabled: Boolean,
+    isCheckingUpdate: Boolean,
+    lastUpdateStatus: String?,
+    onToggleAutoUpdate: (Boolean) -> Unit,
+    onCheckForUpdate: () -> Unit,
+    onManualRefreshData: () -> Unit
+) {
+    val palette = LocalTutorPalette.current
+    var showReleaseNotes by remember { mutableStateOf(false) }
+
+    Card(
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = palette.surface),
+        border = BorderStroke(1.dp, palette.border)
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.SystemUpdate,
+                        contentDescription = null,
+                        tint = palette.accent,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Column {
+                        Text(
+                            text = "App Updates & Version",
+                            style = MaterialTheme.typography.titleLarge,
+                            color = palette.ink
+                        )
+                        Text(
+                            text = "Version ${AppReleaseInfo.currentVersionLabel}",
+                            fontFamily = MonoFontFamily,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = palette.accentDark
+                        )
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = palette.availableSoft,
+                    border = BorderStroke(1.dp, palette.availableBorder)
+                ) {
+                    Text(
+                        text = "v${AppReleaseInfo.currentVersionName}",
+                        fontFamily = MonoFontFamily,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = palette.availableDark,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Auto-Update Check",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = palette.ink
+                    )
+                    Text(
+                        text = if (autoUpdateEnabled) {
+                            "Automatically checks release info & refreshes synced schedule on launch."
+                        } else {
+                            "Manual only — tap Check for Update whenever you want."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.inkMuted
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Switch(
+                    checked = autoUpdateEnabled,
+                    onCheckedChange = onToggleAutoUpdate,
+                    modifier = Modifier.testTag("auto_update_switch")
+                )
+            }
+
+            if (!lastUpdateStatus.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = palette.background,
+                    border = BorderStroke(1.dp, palette.border),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = lastUpdateStatus,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.inkSecondary,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = onCheckForUpdate,
+                    enabled = !isCheckingUpdate,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = palette.accent,
+                        contentColor = if (palette.isDark) Color(0xFF0B1120) else Color.White
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("check_for_update_button")
+                ) {
+                    if (isCheckingUpdate) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = if (palette.isDark) Color(0xFF0B1120) else Color.White
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.SystemUpdate,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (isCheckingUpdate) "Checking…" else "Check for Update",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onManualRefreshData,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.testTag("manual_refresh_update_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Sync,
+                        contentDescription = "Refresh schedule",
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Sync")
+                }
+            }
+
+            TextButton(
+                onClick = { showReleaseNotes = true },
+                modifier = Modifier.testTag("view_release_notes_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.History,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("View Release Notes & Version History")
+            }
+        }
+    }
+
+    if (showReleaseNotes) {
+        AlertDialog(
+            onDismissRequest = { showReleaseNotes = false },
+            title = { Text("Release Notes") },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    AppReleaseInfo.changelog.forEach { release ->
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = palette.background,
+                            border = BorderStroke(1.dp, palette.border),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "v${release.versionName} (Build ${release.versionCode})",
+                                        fontFamily = MonoFontFamily,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = palette.accentDark
+                                    )
+                                    Text(
+                                        text = release.releaseDate,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = palette.inkMuted
+                                    )
+                                }
+                                release.highlights.forEach { bullet ->
+                                    Text(
+                                        text = "• $bullet",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.inkSecondary
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = { showReleaseNotes = false }) {
+                    Text("Close")
+                }
+            }
+        )
+    }
+}
+
 

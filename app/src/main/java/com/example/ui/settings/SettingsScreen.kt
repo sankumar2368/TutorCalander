@@ -81,6 +81,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.domain.AvailabilityEngine
 import com.example.domain.TimeZoneCatalog
 import com.example.domain.TimeZoneOption
 import com.example.model.AppThemeId
@@ -94,6 +95,7 @@ import com.example.ui.blocks.ClockTimePickerDialog
 import com.example.ui.components.MandanaCornerBackdrop
 import com.example.ui.components.MandanaPageBackground
 import com.example.ui.components.MandanaStampStrip
+import com.example.ui.components.NotificationBellButton
 import com.example.ui.theme.LocalTutorPalette
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.SourceSwatchPalette
@@ -126,6 +128,13 @@ fun SettingsScreen(
     onUpdateReminderSettings: (enabled: Boolean, minutesBefore: Int, toneUri: String, toneTitle: String) -> Unit,
     onUpdateAlarmSettings: (enabled: Boolean, minutesBefore: Int, toneUri: String, toneTitle: String) -> Unit = { _, _, _, _ -> },
     onToggleAutoRefresh: (Boolean) -> Unit,
+    onSetWeekStartDay: (DayOfWeek) -> Unit = {},
+    onToggleAutoUpdate: (Boolean) -> Unit = {},
+    onManualUpdateCheck: () -> Unit = {},
+    isCheckingUpdate: Boolean = false,
+    lastUpdateStatus: String? = null,
+    unreadNotificationCount: Int = 0,
+    onOpenNotificationsLog: () -> Unit = {},
     onConnectOrSyncGoogleCalendar: () -> Unit,
     onDisconnectGoogleCalendar: () -> Unit,
     onChangeGoogleSourceTag: (String) -> Unit,
@@ -199,6 +208,12 @@ fun SettingsScreen(
                                 color = palette.inkMuted
                             )
                         }
+                    },
+                    actions = {
+                        NotificationBellButton(
+                            unreadCount = unreadNotificationCount,
+                            onClick = onOpenNotificationsLog
+                        )
                     }
                 )
                 MandanaStampStrip(height = 12.dp)
@@ -216,10 +231,30 @@ fun SettingsScreen(
             LazyColumn(
                 modifier = Modifier
                     .fillMaxSize()
-                    .widthIn(max = 840.dp),
+                    .widthIn(max = 960.dp),
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 32.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
+                // 0. APP UPDATES & UNIQUE VERSION INFO
+                item(key = "app_updates") {
+                    AppUpdateCard(
+                        autoUpdateEnabled = settings.autoUpdateEnabled,
+                        isCheckingUpdate = isCheckingUpdate,
+                        lastUpdateStatus = lastUpdateStatus,
+                        onToggleAutoUpdate = onToggleAutoUpdate,
+                        onCheckForUpdate = onManualUpdateCheck,
+                        onManualRefreshData = onSyncAllCalendars
+                    )
+                }
+
+                // 0b. CONFIGURABLE WEEK START DAY
+                item(key = "week_start_day") {
+                    WeekStartDayCard(
+                        selectedDay = settings.weekStartDay,
+                        onSelectDay = onSetWeekStartDay
+                    )
+                }
+
                 // 1. THEMES & MANDANA STYLE
                 item(key = "app_themes") {
                     ThemeSelectorCard(
@@ -435,7 +470,10 @@ fun SettingsScreen(
 
                             Spacer(modifier = Modifier.height(12.dp))
 
-                            DayOfWeek.entries.forEachIndexed { index, day ->
+                            val orderedWeekdays = remember(settings.weekStartDay) {
+                                AvailabilityEngine.weekdayOrderFrom(settings.weekStartDay)
+                            }
+                            orderedWeekdays.forEachIndexed { index, day ->
                                 val hours = draftWorkingHours[day] ?: DayWorkingHours()
                                 val segments = if (hours.segments.isNotEmpty()) {
                                     hours.segments
@@ -591,14 +629,13 @@ fun SettingsScreen(
                                                             val remaining = segments.filterIndexed { i, _ -> i != segIdx }
                                                             val updated = hours.copy(segments = remaining).normalized()
                                                             draftWorkingHours = draftWorkingHours + (day to updated)
-                                                        },
-                                                        modifier = Modifier.size(32.dp)
+                                                        }
                                                     ) {
                                                         Icon(
                                                             imageVector = Icons.Rounded.Close,
                                                             contentDescription = "Remove shift part",
                                                             tint = palette.danger,
-                                                            modifier = Modifier.size(16.dp)
+                                                            modifier = Modifier.size(18.dp)
                                                         )
                                                     }
                                                 }

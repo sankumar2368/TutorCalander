@@ -86,11 +86,18 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.domain.AvailabilityEngine
 import com.example.domain.ClashPair
+import com.example.domain.SessionLiveStatus
+import com.example.domain.SessionOccurrenceKey
 import com.example.domain.TimeZoneCatalog
+import com.example.model.PRIMARY_TIME_ZONE_ID
 import com.example.model.ScheduleBlock
 import com.example.model.ScheduleSource
 import com.example.ui.components.MandanaPageBackground
 import com.example.ui.components.MandanaStampStrip
+import com.example.ui.components.NotificationBellButton
+import com.example.ui.components.SessionDateStamp
+import com.example.ui.components.SessionStatusPill
+import com.example.ui.components.formatShortDayMonth
 import com.example.ui.theme.LocalTutorPalette
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.parseHexColor
@@ -98,13 +105,15 @@ import com.example.viewmodel.TutorWorkspaceData
 import java.time.DayOfWeek
 import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
-import java.time.temporal.TemporalAdjusters
 import java.util.Locale
 
 private val HOUR_HEIGHT_DP = 64.dp
 private val TIME_AXIS_WIDTH_DP = 64.dp
 private val HEADER_HEIGHT_DP = 52.dp
+private val WEEK_RANGE_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("d MMM yyyy", Locale.US)
+private val LIVE_TS_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("hh:mm a · MMM d, yyyy", Locale.US)
 
 private data class PositionedGridBlock(
     val block: ScheduleBlock,
@@ -139,6 +148,8 @@ fun WeekCalendarGridScreen(
     onSwitchToMonth: () -> Unit,
     onOpenSearch: () -> Unit,
     onOpenShareAvailability: () -> Unit,
+    unreadNotificationCount: Int = 0,
+    onOpenNotificationsLog: () -> Unit = {},
     onPullToRefresh: () -> Unit = {},
     onAddBlock: () -> Unit,
     onTapEmptySlot: (LocalDate, Int, Int) -> Unit,
@@ -148,41 +159,51 @@ fun WeekCalendarGridScreen(
 ) {
     val palette = LocalTutorPalette.current
     val sourcesById = remember(data.sources) { data.sources.associateBy { it.id } }
+    val activeZoneIds = remember(data.settings) { data.settings.activeDashboardZoneIds() }
 
     var hideCancelled by rememberSaveable { mutableStateOf(true) }
     var isListView by rememberSaveable { mutableStateOf(false) }
+    var selectedGridZoneId by rememberSaveable { mutableStateOf(PRIMARY_TIME_ZONE_ID) }
+    val activeGridZoneId = if (selectedGridZoneId in activeZoneIds) selectedGridZoneId else PRIMARY_TIME_ZONE_ID
+    val activeZoneOption = remember(activeGridZoneId) { TimeZoneCatalog.optionFor(activeGridZoneId) }
+    val activeZoneObj = remember(activeGridZoneId) { ZoneId.of(activeGridZoneId) }
 
     val nowZdtIst = remember(nowInstant) { nowInstant.atZone(TimeZoneCatalog.IST_ZONE) }
+    val nowZdtActive = remember(nowInstant, activeZoneObj) { nowInstant.atZone(activeZoneObj) }
     val todayIst = nowZdtIst.toLocalDate()
-    val currentMinuteOfDayIst = nowZdtIst.hour * 60 + nowZdtIst.minute
-    val liveTimestampLabel = remember(nowInstant) {
-        nowZdtIst.format(DateTimeFormatter.ofPattern("hh:mm a · MMM d, yyyy", Locale.US)) + " IST"
+    val currentMinuteOfDayActive = nowZdtActive.hour * 60 + nowZdtActive.minute
+    val liveTimestampLabel = remember(nowInstant, activeGridZoneId) {
+        val abbrev = TimeZoneCatalog.seasonalAbbreviationForDate(activeGridZoneId, nowZdtActive.toLocalDate())
+        "${nowZdtActive.format(LIVE_TS_FMT)} $abbrev"
     }
 
-    val weekStart = remember(data.selectedDateIst) {
-        data.selectedDateIst.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
+    val weekStart = remember(data.selectedDateIst, data.settings.weekStartDay) {
+        AvailabilityEngine.weekStartFor(data.selectedDateIst, data.settings.weekStartDay)
     }
     val weekEnd = remember(weekStart) { weekStart.plusDays(6) }
     val weekRangeLabel = remember(weekStart, weekEnd) {
-        val fmt = DateTimeFormatter.ofPattern("d MMM yyyy", Locale.US)
-        "${weekStart.format(fmt)} – ${weekEnd.format(fmt)}"
+        "${weekStart.format(WEEK_RANGE_FMT)} – ${weekEnd.format(WEEK_RANGE_FMT)}"
     }
 
-    val dayModels = remember(weekStart, data.blocks, data.settings, sourcesById, hideCancelled) {
+    val (liveKeys, nextUpcomingKey) = remember(data.blocks, nowInstant) {
+        AvailabilityEngine.computeLiveAndUpcomingKeys(data.blocks, nowInstant)
+    }
+
+    val indexedBlocks = remember(data.blocks) { AvailabilityEngine.indexBlocks(data.blocks) }
+    val dayModels = remember(weekStart, indexedBlocks, data.blocks, data.settings, sourcesById, hideCancelled) {
         (0L..6L).map { offset ->
             val date = weekStart.plusDays(offset)
-            val activeBlocks = data.blocks
-                .filter { AvailabilityEngine.occursOnDate(it, date) }
+            val activeBlocks = indexedBlocks.blocksOnDate(date)
                 .sortedWith(compareBy<ScheduleBlock> { it.startMinuteIst }.thenBy { it.endMinuteIst })
             val cancelledBlocks = if (hideCancelled) {
                 emptyList()
             } else {
-                data.blocks
+                indexedBlocks.weeklyBlocks
                     .filter { AvailabilityEngine.isCancelledOccurrence(it, date) }
                     .sortedWith(compareBy<ScheduleBlock> { it.startMinuteIst }.thenBy { it.endMinuteIst })
             }
             val clashPairs = AvailabilityEngine.computeClashPairs(activeBlocks)
-            val dayResult = AvailabilityEngine.computeDaySchedule(date, data.settings, data.blocks, sourcesById)
+            val dayResult = AvailabilityEngine.computeDaySchedule(date, data.settings, activeBlocks, sourcesById)
             val workingMinutes = if (dayResult.workingHoursEnabled) {
                 dayResult.workingSegmentsIst.sumOf { it.durationMinutes }
             } else {
@@ -259,6 +280,10 @@ fun WeekCalendarGridScreen(
                                 tint = palette.ink
                             )
                         }
+                        NotificationBellButton(
+                            unreadCount = unreadNotificationCount,
+                            onClick = onOpenNotificationsLog
+                        )
                         Surface(
                             onClick = onOpenShareAvailability,
                             shape = RoundedCornerShape(10.dp),
@@ -521,6 +546,50 @@ fun WeekCalendarGridScreen(
                                     }
                                 }
                             }
+                            if (activeZoneIds.size > 1) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Public,
+                                        contentDescription = "Active time zones",
+                                        tint = palette.inkMuted,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    activeZoneIds.forEach { tzId ->
+                                        val opt = remember(tzId) { TimeZoneCatalog.optionFor(tzId) }
+                                        val abbrev = remember(tzId, weekStart) {
+                                            TimeZoneCatalog.seasonalAbbreviationForDate(tzId, weekStart)
+                                        }
+                                        val isActive = tzId == activeGridZoneId
+                                        Surface(
+                                            onClick = { selectedGridZoneId = tzId },
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = if (isActive) palette.accent else palette.background,
+                                            border = BorderStroke(
+                                                1.dp,
+                                                if (isActive) palette.accent else palette.border
+                                            ),
+                                            modifier = Modifier.testTag("week_tz_toggle_${opt.shortCode.lowercase()}")
+                                        ) {
+                                            Text(
+                                                text = "${opt.shortCode} ($abbrev)",
+                                                fontFamily = MonoFontFamily,
+                                                fontSize = 10.sp,
+                                                fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium,
+                                                color = if (isActive) {
+                                                    if (palette.isDark) Color(0xFF0B1120) else Color.White
+                                                } else palette.inkSecondary,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -591,6 +660,10 @@ fun WeekCalendarGridScreen(
                         WeekListView(
                             dayModels = dayModels,
                             todayIst = todayIst,
+                            activeGridZoneId = activeGridZoneId,
+                            activeZoneShortCode = activeZoneOption.shortCode,
+                            liveKeys = liveKeys,
+                            nextUpcomingKey = nextUpcomingKey,
                             sourcesById = sourcesById,
                             onTapBlock = onTapBlock,
                             onTapAddForDate = { d -> onTapEmptySlot(d, 540, 600) },
@@ -602,7 +675,11 @@ fun WeekCalendarGridScreen(
                             dayModels = dayModels,
                             selectedDateIst = data.selectedDateIst,
                             todayIst = todayIst,
-                            currentMinuteOfDayIst = currentMinuteOfDayIst,
+                            activeGridZoneId = activeGridZoneId,
+                            activeZoneShortCode = activeZoneOption.shortCode,
+                            currentMinuteOfDayActive = currentMinuteOfDayActive,
+                            liveKeys = liveKeys,
+                            nextUpcomingKey = nextUpcomingKey,
                             onSelectDate = onSelectDate,
                             onTapEmptySlot = onTapEmptySlot,
                             onTapBlock = onTapBlock
@@ -651,7 +728,11 @@ private fun WeekTimeGridBody(
     dayModels: List<WeekDayGridModel>,
     selectedDateIst: LocalDate,
     todayIst: LocalDate,
-    currentMinuteOfDayIst: Int,
+    activeGridZoneId: String,
+    activeZoneShortCode: String,
+    currentMinuteOfDayActive: Int,
+    liveKeys: Set<SessionOccurrenceKey>,
+    nextUpcomingKey: SessionOccurrenceKey?,
     onSelectDate: (LocalDate) -> Unit,
     onTapEmptySlot: (LocalDate, Int, Int) -> Unit,
     onTapBlock: (ScheduleBlock) -> Unit
@@ -661,10 +742,21 @@ private fun WeekTimeGridBody(
     val horizontalScroll = rememberScrollState()
     val density = LocalDensity.current
 
+    // Compute offset delta from IST to selected active timezone for left-axis labels (DST-aware for weekStart)
+    val anchorDate = dayModels.firstOrNull()?.date ?: todayIst
+    val axisOffsetMinutes = remember(activeGridZoneId, anchorDate) {
+        if (activeGridZoneId == PRIMARY_TIME_ZONE_ID) 0
+        else {
+            val zdtIst = anchorDate.atTime(12, 0).atZone(TimeZoneCatalog.IST_ZONE)
+            val zdtTarget = zdtIst.withZoneSameInstant(ZoneId.of(activeGridZoneId))
+            (zdtTarget.offset.totalSeconds - zdtIst.offset.totalSeconds) / 60
+        }
+    }
+
     // Auto-scroll smoothly near the earliest class of the week (or current hour minus 1h)
     val initialScrollMinute = remember(dayModels.firstOrNull()?.date) {
         val earliest = dayModels.flatMap { it.activeBlocks }.minOfOrNull { it.startMinuteIst }
-        val anchor = earliest ?: (currentMinuteOfDayIst - 60).coerceAtLeast(0)
+        val anchor = earliest ?: (currentMinuteOfDayActive - 60).coerceAtLeast(0)
         (anchor - 45).coerceIn(0, 1200)
     }
     LaunchedEffect(initialScrollMinute) {
@@ -700,10 +792,11 @@ private fun WeekTimeGridBody(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = "IST",
+                        text = activeZoneShortCode,
                         fontFamily = MonoFontFamily,
+                        fontWeight = FontWeight.Bold,
                         style = MaterialTheme.typography.labelSmall,
-                        color = palette.inkMuted
+                        color = palette.accentDark
                     )
                 }
 
@@ -805,6 +898,7 @@ private fun WeekTimeGridBody(
                         .background(palette.background)
                 ) {
                     for (hour in 0..23) {
+                        val axisMinute = ((hour * 60 + axisOffsetMinutes) % 1440 + 1440) % 1440
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -813,7 +907,7 @@ private fun WeekTimeGridBody(
                             contentAlignment = Alignment.TopEnd
                         ) {
                             Text(
-                                text = TimeZoneCatalog.formatMinutesOfDay(hour * 60),
+                                text = TimeZoneCatalog.formatMinutesOfDay(axisMinute),
                                 fontFamily = MonoFontFamily,
                                 fontSize = 10.sp,
                                 color = palette.inkMuted,
@@ -839,7 +933,11 @@ private fun WeekTimeGridBody(
                                 totalHeight = totalGridHeight,
                                 isToday = isToday,
                                 hasClash = hasClash,
-                                currentMinuteOfDayIst = currentMinuteOfDayIst,
+                                activeGridZoneId = activeGridZoneId,
+                                currentMinuteOfDayActive = currentMinuteOfDayActive,
+                                axisOffsetMinutes = axisOffsetMinutes,
+                                liveKeys = liveKeys,
+                                nextUpcomingKey = nextUpcomingKey,
                                 onTapEmptySlot = onTapEmptySlot,
                                 onTapBlock = onTapBlock
                             )
@@ -858,7 +956,11 @@ private fun DayGridColumn(
     totalHeight: Dp,
     isToday: Boolean,
     hasClash: Boolean,
-    currentMinuteOfDayIst: Int,
+    activeGridZoneId: String,
+    currentMinuteOfDayActive: Int,
+    axisOffsetMinutes: Int,
+    liveKeys: Set<SessionOccurrenceKey>,
+    nextUpcomingKey: SessionOccurrenceKey?,
     onTapEmptySlot: (LocalDate, Int, Int) -> Unit,
     onTapBlock: (ScheduleBlock) -> Unit
 ) {
@@ -943,8 +1045,30 @@ private fun DayGridColumn(
             }
             val contentTextColor = if (positioned.isCancelled) palette.ink else Color.White
             val sourceLabel = positioned.source?.name ?: "Blocked"
+            val liveStatus = if (positioned.isCancelled) SessionLiveStatus.NONE else {
+                AvailabilityEngine.sessionLiveStatus(
+                    block = blk,
+                    dateIst = dayModel.date,
+                    liveKeys = liveKeys,
+                    nextUpcomingKey = nextUpcomingKey
+                )
+            }
+            val displayTimeText = remember(dayModel.date, startMin, endMin, activeGridZoneId) {
+                if (activeGridZoneId == PRIMARY_TIME_ZONE_ID) {
+                    "${TimeZoneCatalog.formatMinutesOfDay(startMin)}–${TimeZoneCatalog.formatMinutesOfDay(endMin)}"
+                } else {
+                    val conv = TimeZoneCatalog.convertIstIntervalToZone(
+                        istDate = dayModel.date,
+                        startMinuteIst = startMin,
+                        endMinuteIst = endMin,
+                        targetZoneIdStr = activeGridZoneId
+                    )
+                    val shift = if (conv.dayShiftLabel.isNotEmpty()) " ${conv.dayShiftLabel}" else ""
+                    "${conv.startTimeText}–${conv.endTimeText}$shift"
+                }
+            }
             val studentTimeShort = blk.studentTimeZoneId
-                ?.takeIf { it.isNotBlank() && it != TimeZoneCatalog.IST_ZONE.id }
+                ?.takeIf { it.isNotBlank() && it != activeGridZoneId }
                 ?.let { tzId ->
                     val conv = TimeZoneCatalog.convertIstIntervalToZone(
                         istDate = dayModel.date,
@@ -960,6 +1084,7 @@ private fun DayGridColumn(
                 shape = RoundedCornerShape(8.dp),
                 color = baseColor,
                 border = when {
+                    liveStatus == SessionLiveStatus.LIVE -> BorderStroke(2.dp, palette.danger)
                     positioned.hasOverlap -> BorderStroke(2.dp, palette.conflict)
                     positioned.isCancelled -> BorderStroke(1.dp, palette.inkMuted.copy(alpha = 0.5f))
                     else -> BorderStroke(0.5.dp, Color.Black.copy(alpha = 0.12f))
@@ -999,7 +1124,14 @@ private fun DayGridColumn(
                                 modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
                             )
                         }
-                        if (positioned.hasOverlap) {
+                        if (liveStatus != SessionLiveStatus.NONE) {
+                            Spacer(modifier = Modifier.width(2.dp))
+                            SessionStatusPill(
+                                status = liveStatus,
+                                compact = true,
+                                onDarkBackground = true
+                            )
+                        } else if (positioned.hasOverlap) {
                             Spacer(modifier = Modifier.width(2.dp))
                             Surface(
                                 shape = RoundedCornerShape(4.dp),
@@ -1023,12 +1155,12 @@ private fun DayGridColumn(
                         fontWeight = FontWeight.SemiBold,
                         color = contentTextColor,
                         textDecoration = if (positioned.isCancelled) TextDecoration.LineThrough else TextDecoration.None,
-                        maxLines = if (laneCount > 1) 2 else 2,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
 
                     Text(
-                        text = "${TimeZoneCatalog.formatMinutesOfDay(startMin)}–${TimeZoneCatalog.formatMinutesOfDay(endMin)}",
+                        text = displayTimeText,
                         fontFamily = MonoFontFamily,
                         fontSize = 8.5.sp,
                         color = contentTextColor.copy(alpha = 0.9f),
@@ -1038,21 +1170,30 @@ private fun DayGridColumn(
 
                     if (studentTimeShort != null && heightDp >= 64.dp && laneCount == 1) {
                         Text(
-                            text = studentTimeShort,
+                            text = "${formatShortDayMonth(dayModel.date)} · $studentTimeShort",
                             fontFamily = MonoFontFamily,
                             fontSize = 8.5.sp,
                             color = contentTextColor.copy(alpha = 0.85f),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                    } else if (heightDp >= 64.dp && laneCount == 1) {
+                        Text(
+                            text = formatShortDayMonth(dayModel.date),
+                            fontFamily = MonoFontFamily,
+                            fontSize = 8.sp,
+                            color = contentTextColor.copy(alpha = 0.8f),
+                            maxLines = 1
+                        )
                     }
                 }
             }
         }
 
-        // Red current-time indicator line with dot (matching screenshot)
+        // Red current-time indicator line with dot (positioned relative to IST axis aligned with active zone offset)
         if (isToday) {
-            val nowYDp = HOUR_HEIGHT_DP * (currentMinuteOfDayIst / 60f)
+            val nowYMinute = ((currentMinuteOfDayActive - axisOffsetMinutes) % 1440 + 1440) % 1440
+            val nowYDp = HOUR_HEIGHT_DP * (nowYMinute / 60f)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1080,6 +1221,10 @@ private fun DayGridColumn(
 private fun WeekListView(
     dayModels: List<WeekDayGridModel>,
     todayIst: LocalDate,
+    activeGridZoneId: String,
+    activeZoneShortCode: String,
+    liveKeys: Set<SessionOccurrenceKey>,
+    nextUpcomingKey: SessionOccurrenceKey?,
     sourcesById: Map<String, ScheduleSource>,
     onTapBlock: (ScheduleBlock) -> Unit,
     onTapAddForDate: (LocalDate) -> Unit,
@@ -1087,10 +1232,11 @@ private fun WeekListView(
     onCancelBlock: (ScheduleBlock, LocalDate) -> Unit
 ) {
     val palette = LocalTutorPalette.current
+    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .widthIn(max = 880.dp),
+            .widthIn(max = 1040.dp),
         contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 96.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
@@ -1222,6 +1368,16 @@ private fun WeekListView(
                                                 color = srcColor,
                                                 fontWeight = FontWeight.SemiBold
                                             )
+                                            val rowStatus = AvailabilityEngine.sessionLiveStatus(
+                                                block = blk,
+                                                dateIst = model.date,
+                                                liveKeys = liveKeys,
+                                                nextUpcomingKey = nextUpcomingKey
+                                            )
+                                            if (rowStatus != SessionLiveStatus.NONE) {
+                                                SessionStatusPill(status = rowStatus, compact = true)
+                                            }
+                                            SessionDateStamp(date = model.date)
                                             if (isClashing) {
                                                 Text(
                                                     text = "CLASH",
@@ -1238,8 +1394,17 @@ private fun WeekListView(
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
+                                        val rowTimeLabel = if (activeGridZoneId == PRIMARY_TIME_ZONE_ID) {
+                                            "${TimeZoneCatalog.formatMinutesOfDay(blk.startMinuteIst)} – ${TimeZoneCatalog.formatMinutesOfDay(blk.endMinuteIst)} IST"
+                                        } else {
+                                            val conv = TimeZoneCatalog.convertIstIntervalToZone(
+                                                model.date, blk.startMinuteIst, blk.endMinuteIst, activeGridZoneId
+                                            )
+                                            val shift = if (conv.dayShiftLabel.isNotEmpty()) " (${conv.dayShiftLabel})" else ""
+                                            "$activeZoneShortCode: ${conv.rangeWithAbbrev}$shift · IST ${TimeZoneCatalog.formatMinutesOfDay(blk.startMinuteIst)}"
+                                        }
                                         Text(
-                                            text = "${TimeZoneCatalog.formatMinutesOfDay(blk.startMinuteIst)} – ${TimeZoneCatalog.formatMinutesOfDay(blk.endMinuteIst)} IST",
+                                            text = rowTimeLabel,
                                             fontFamily = MonoFontFamily,
                                             style = MaterialTheme.typography.bodySmall,
                                             color = palette.inkSecondary
@@ -1358,6 +1523,7 @@ private fun WeekListView(
                 }
             }
         }
+    }
     }
 }
 

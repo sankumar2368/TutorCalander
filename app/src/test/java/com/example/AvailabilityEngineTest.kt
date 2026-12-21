@@ -395,4 +395,62 @@ class AvailabilityEngineTest {
         assertEquals(null, TimeZoneCatalog.nextDstTransitionLabel("Asia/Kolkata", winterInstant))
         assertEquals(null, TimeZoneCatalog.nextDstTransitionLabel("Pacific/Honolulu", winterInstant))
     }
+
+    @Test
+    fun computeLiveAndUpcomingKeysTagsOngoingAsLiveAndOnlyNextAsUpcoming() {
+        val date = LocalDate.of(2026, 12, 22)
+        val nowInstant = TimeZoneCatalog.istDateMinuteToInstant(date, 630) // 10:30 AM IST
+
+        val past = ScheduleBlock(
+            id = "past",
+            title = "Past Class",
+            sourceId = "src_tutela",
+            recurrenceType = RecurrenceType.SINGLE,
+            dateIso = date.toString(),
+            startMinuteIst = 540, // 9:00 AM
+            endMinuteIst = 600    // 10:00 AM
+        )
+        val ongoing = past.copy(id = "live", title = "Ongoing Class", startMinuteIst = 600, endMinuteIst = 660)
+        val next = past.copy(id = "next", title = "Next Class", startMinuteIst = 720, endMinuteIst = 780)
+        val later = past.copy(id = "later", title = "Later Class", startMinuteIst = 840, endMinuteIst = 900)
+
+        val (liveKeys, nextKey) = AvailabilityEngine.computeLiveAndUpcomingKeys(
+            blocks = listOf(later, past, next, ongoing),
+            nowInstant = nowInstant
+        )
+
+        assertEquals(
+            com.example.domain.SessionLiveStatus.NONE,
+            AvailabilityEngine.sessionLiveStatus(past, date, liveKeys, nextKey)
+        )
+        assertEquals(
+            com.example.domain.SessionLiveStatus.LIVE,
+            AvailabilityEngine.sessionLiveStatus(ongoing, date, liveKeys, nextKey)
+        )
+        assertEquals(
+            com.example.domain.SessionLiveStatus.UPCOMING,
+            AvailabilityEngine.sessionLiveStatus(next, date, liveKeys, nextKey)
+        )
+        assertEquals(
+            com.example.domain.SessionLiveStatus.NONE,
+            AvailabilityEngine.sessionLiveStatus(later, date, liveKeys, nextKey)
+        )
+    }
+
+    @Test
+    fun configurableWeekStartDayComputesExpectedStartDateAndOrder() {
+        val wednesday = LocalDate.of(2026, 12, 23) // Wednesday
+        assertEquals(LocalDate.of(2026, 12, 21), AvailabilityEngine.weekStartFor(wednesday, DayOfWeek.MONDAY))
+        assertEquals(LocalDate.of(2026, 12, 20), AvailabilityEngine.weekStartFor(wednesday, DayOfWeek.SUNDAY))
+        assertEquals(LocalDate.of(2026, 12, 23), AvailabilityEngine.weekStartFor(wednesday, DayOfWeek.WEDNESDAY))
+
+        val sundayOrder = AvailabilityEngine.weekdayOrderFrom(DayOfWeek.SUNDAY)
+        assertEquals(DayOfWeek.SUNDAY, sundayOrder.first())
+        assertEquals(DayOfWeek.SATURDAY, sundayOrder.last())
+        assertEquals(7, sundayOrder.size)
+
+        val mondayOrder = AvailabilityEngine.weekdayOrderFrom(DayOfWeek.MONDAY)
+        assertEquals(DayOfWeek.MONDAY, mondayOrder.first())
+        assertEquals(DayOfWeek.SUNDAY, mondayOrder.last())
+    }
 }

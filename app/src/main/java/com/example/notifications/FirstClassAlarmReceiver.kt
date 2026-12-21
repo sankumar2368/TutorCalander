@@ -40,6 +40,21 @@ class FirstClassAlarmReceiver : BroadcastReceiver() {
                 val title = intent.getStringExtra(FirstClassAlarmManager.EXTRA_TITLE) ?: "First Class Soon"
                 val body = intent.getStringExtra(FirstClassAlarmManager.EXTRA_BODY) ?: "Your first scheduled class starts soon."
                 val toneUri = intent.getStringExtra(FirstClassAlarmManager.EXTRA_TONE_URI) ?: ""
+                val studentDetail = intent.getStringExtra(FirstClassAlarmManager.EXTRA_STUDENT_DETAIL).orEmpty()
+                val companyName = intent.getStringExtra(FirstClassAlarmManager.EXTRA_COMPANY_NAME).orEmpty()
+                val tutorTime = intent.getStringExtra(FirstClassAlarmManager.EXTRA_TUTOR_TIME).orEmpty()
+                val studentTime = intent.getStringExtra(FirstClassAlarmManager.EXTRA_STUDENT_TIME).orEmpty()
+
+                NotificationLogStore.append(
+                    context = context,
+                    type = NotificationLogType.ALARM,
+                    title = title,
+                    body = body,
+                    studentDetail = studentDetail,
+                    companyName = companyName,
+                    tutorTimeText = tutorTime,
+                    studentTimeText = studentTime
+                )
 
                 FirstClassAlarmManager.ensureAlarmChannel(context)
                 FirstClassAlarmManager.playAlarmSoundLoop(context, toneUri)
@@ -69,6 +84,10 @@ class FirstClassAlarmReceiver : BroadcastReceiver() {
                     putExtra(FirstClassAlarmManager.EXTRA_TITLE, title)
                     putExtra(FirstClassAlarmManager.EXTRA_BODY, body)
                     putExtra(FirstClassAlarmManager.EXTRA_TONE_URI, toneUri)
+                    putExtra(FirstClassAlarmManager.EXTRA_STUDENT_DETAIL, studentDetail)
+                    putExtra(FirstClassAlarmManager.EXTRA_COMPANY_NAME, companyName)
+                    putExtra(FirstClassAlarmManager.EXTRA_TUTOR_TIME, tutorTime)
+                    putExtra(FirstClassAlarmManager.EXTRA_STUDENT_TIME, studentTime)
                 }
                 val snoozePi = PendingIntent.getBroadcast(
                     context,
@@ -81,6 +100,8 @@ class FirstClassAlarmReceiver : BroadcastReceiver() {
                     .setSmallIcon(R.drawable.ic_notification_calendar)
                     .setContentTitle(title)
                     .setContentText(body)
+                    .setSubText(companyName.takeIf { it.isNotBlank() })
+                    .setStyle(NotificationCompat.BigTextStyle().bigText(body).setBigContentTitle(title))
                     .setCategory(NotificationCompat.CATEGORY_ALARM)
                     .setPriority(NotificationCompat.PRIORITY_MAX)
                     .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)

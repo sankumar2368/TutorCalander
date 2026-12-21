@@ -151,6 +151,8 @@ data class TutorSettings(
     val alarmToneUri: String = "",
     val alarmToneTitle: String = "Default Alarm",
     val autoRefreshEnabled: Boolean = true,
+    val autoUpdateEnabled: Boolean = true,
+    val weekStartDay: DayOfWeek = DayOfWeek.MONDAY,
     val tutorialCompleted: Boolean = false,
     val createdAt: Timestamp? = null,
     val updatedAt: Timestamp? = null

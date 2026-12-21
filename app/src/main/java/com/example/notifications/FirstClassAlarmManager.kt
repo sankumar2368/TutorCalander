@@ -53,6 +53,10 @@ object FirstClassAlarmManager {
     const val EXTRA_TITLE = "extra_alarm_title"
     const val EXTRA_BODY = "extra_alarm_body"
     const val EXTRA_TONE_URI = "extra_alarm_tone_uri"
+    const val EXTRA_STUDENT_DETAIL = "extra_alarm_student_detail"
+    const val EXTRA_COMPANY_NAME = "extra_alarm_company_name"
+    const val EXTRA_TUTOR_TIME = "extra_alarm_tutor_time"
+    const val EXTRA_STUDENT_TIME = "extra_alarm_student_time"
 
     @Volatile
     private var activePlayer: MediaPlayer? = null
@@ -139,17 +143,49 @@ object FirstClassAlarmManager {
             return null
         }
 
-        val srcName = sourcesById[planned.block.sourceId]?.name?.let { " [$it]" } ?: ""
+        val srcName = sourcesById[planned.block.sourceId]?.name ?: "Scheduled"
         val startStr = TimeZoneCatalog.formatMinutesOfDay(planned.block.startMinuteIst)
+        val endStr = TimeZoneCatalog.formatMinutesOfDay(planned.block.endMinuteIst)
         val dateStr = TimeZoneCatalog.formatShortDate(planned.dateIst)
-        val title = "First Class in ${planned.leadMinutes} min: ${planned.block.title}"
-        val body = "$dateStr · $startStr IST$srcName"
+        val tutorTimeText = "$dateStr · $startStr–$endStr IST"
+        val studentTzId = planned.block.studentTimeZoneId
+            ?.takeIf { it.isNotBlank() && it != TimeZoneCatalog.IST_ZONE.id }
+            ?: settings.selectedTimeZoneIds.firstOrNull { it.isNotBlank() && it != TimeZoneCatalog.IST_ZONE.id }
+        val studentTimeText = studentTzId?.let { tzId ->
+            runCatching {
+                val conv = TimeZoneCatalog.convertIstIntervalToZone(
+                    istDate = planned.dateIst,
+                    startMinuteIst = planned.block.startMinuteIst,
+                    endMinuteIst = planned.block.endMinuteIst,
+                    targetZoneIdStr = tzId
+                )
+                val shift = if (conv.dayShiftLabel.isNotEmpty()) " (${conv.dayShiftLabel})" else ""
+                "${conv.shortCode}: ${conv.rangeWithAbbrev}$shift"
+            }.getOrNull()
+        }.orEmpty()
+
+        val title = "First Class in ${planned.leadMinutes} min · ${planned.block.title} [$srcName]"
+        val body = buildString {
+            append("Student/Session: ").append(planned.block.title)
+            append("\nCompany: ").append(srcName)
+            append("\nTutor: ").append(tutorTimeText)
+            if (studentTimeText.isNotBlank()) {
+                append("\nStudent: ").append(studentTimeText)
+            }
+            if (planned.block.notes.isNotBlank()) {
+                append("\nNotes: ").append(planned.block.notes.take(100))
+            }
+        }
 
         val intent = Intent(context, FirstClassAlarmReceiver::class.java).apply {
             action = ACTION_TRIGGER_ALARM
             putExtra(EXTRA_TITLE, title)
             putExtra(EXTRA_BODY, body)
             putExtra(EXTRA_TONE_URI, settings.alarmToneUri)
+            putExtra(EXTRA_STUDENT_DETAIL, planned.block.title)
+            putExtra(EXTRA_COMPANY_NAME, srcName)
+            putExtra(EXTRA_TUTOR_TIME, tutorTimeText)
+            putExtra(EXTRA_STUDENT_TIME, studentTimeText)
         }
         val pi = PendingIntent.getBroadcast(
             context,

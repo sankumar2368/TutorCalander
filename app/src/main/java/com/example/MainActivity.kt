@@ -14,13 +14,18 @@ import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.CalendarMonth
@@ -35,9 +40,13 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -67,8 +76,10 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.data.TutorCalendarRepository
 import com.example.domain.TimeZoneCatalog
+import com.example.model.AppReleaseInfo
 import com.example.model.AppThemeId
 import com.example.notifications.FirstClassAlarmManager
+import com.example.notifications.NotificationLogStore
 import com.example.notifications.ReminderScheduler
 import com.example.sync.CalendarAuthOutcome
 import com.example.sync.CalendarBackgroundSyncScheduler
@@ -78,6 +89,7 @@ import com.example.ui.auth.signOutUser
 import com.example.ui.blocks.BlockEditorDialog
 import com.example.ui.blocks.CancelBlockDialog
 import com.example.ui.blocks.RescheduleBlockDialog
+import com.example.ui.components.NotificationLogDialog
 import com.example.ui.dashboard.DashboardScreen
 import com.example.ui.month.MonthCalendarScreen
 import com.example.ui.search.SearchScheduleScreen
@@ -92,7 +104,10 @@ import com.example.ui.week.WeekCalendarGridScreen
 import com.example.viewmodel.AppTab
 import com.example.viewmodel.TutorCalendarViewModel
 import com.example.viewmodel.TutorUiState
+import java.time.Instant
 import java.time.LocalDate
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
@@ -189,6 +204,13 @@ private fun AuthenticatedTutorApp(
     var showGoogleConnectTagPicker by remember { mutableStateOf(false) }
     var pendingGoogleTagId by remember { mutableStateOf<String?>(null) }
     var askedNotificationPermissionOnce by rememberSaveable(currentUserId) { mutableStateOf(false) }
+    var showNotificationsLog by remember { mutableStateOf(false) }
+    var isCheckingUpdate by remember { mutableStateOf(false) }
+    var lastUpdateStatus by remember { mutableStateOf<String?>(null) }
+    val notificationLogEntries by NotificationLogStore.entries.collectAsStateWithLifecycle()
+    val unreadNotificationCount = remember(notificationLogEntries) {
+        notificationLogEntries.count { !it.isRead }
+    }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -296,9 +318,39 @@ private fun AuthenticatedTutorApp(
         }
     }
 
-    // Ensure periodic 15-minute background sync is registered whenever signed in
+    // Ensure periodic 15-minute background sync & notification log store are initialized
     LaunchedEffect(currentUserId) {
         CalendarBackgroundSyncScheduler.schedulePeriodicSync(context)
+        NotificationLogStore.ensureLoaded(context)
+    }
+
+    val autoUpdateEnabled = readyData?.settings?.autoUpdateEnabled ?: true
+    val runUpdateCheck: (Boolean) -> Unit = { showSnackbar ->
+        if (!isCheckingUpdate) {
+            scope.launch {
+                isCheckingUpdate = true
+                val checkedAt = Instant.now()
+                    .atZone(TimeZoneCatalog.IST_ZONE)
+                    .format(DateTimeFormatter.ofPattern("d MMM, h:mm a", Locale.US))
+                viewModel.syncAllCalendars(silent = true)
+                delay(350L)
+                val statusMsg = "Up to date · ${AppReleaseInfo.currentVersionLabel} (Checked $checkedAt IST)"
+                lastUpdateStatus = statusMsg
+                isCheckingUpdate = false
+                if (showSnackbar) {
+                    viewModel.notifyMessage("App is up to date (${AppReleaseInfo.currentVersionLabel})")
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(currentUserId, autoUpdateEnabled) {
+        if (autoUpdateEnabled && lastUpdateStatus == null) {
+            val checkedAt = Instant.now()
+                .atZone(TimeZoneCatalog.IST_ZONE)
+                .format(DateTimeFormatter.ofPattern("d MMM, h:mm a", Locale.US))
+            lastUpdateStatus = "Up to date · ${AppReleaseInfo.currentVersionLabel} (Auto-checked $checkedAt IST)"
+        }
     }
 
     val triggerPullToRefresh: () -> Unit = {
@@ -499,98 +551,10 @@ private fun AuthenticatedTutorApp(
                         onJumpToDate = viewModel::jumpToDateInDayView
                     )
                 } else {
-                    Scaffold(
-                        containerColor = palette.background,
-                        contentWindowInsets = WindowInsets(0, 0, 0, 0),
-                        bottomBar = {
-                            Column {
-                                HorizontalDivider(color = palette.border)
-                                NavigationBar(
-                                    containerColor = palette.surface,
-                                    tonalElevation = 0.dp,
-                                    windowInsets = WindowInsets.navigationBars
-                                ) {
-                                    val navColors = NavigationBarItemDefaults.colors(
-                                        selectedIconColor = palette.accentDark,
-                                        selectedTextColor = palette.accentDark,
-                                        indicatorColor = palette.accentSoft,
-                                        unselectedIconColor = palette.inkMuted,
-                                        unselectedTextColor = palette.inkMuted
-                                    )
-                                    NavigationBarItem(
-                                        selected = activeTab == AppTab.DAY,
-                                        onClick = { viewModel.selectTab(AppTab.DAY) },
-                                        icon = {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Today,
-                                                contentDescription = stringResource(R.string.tab_day)
-                                            )
-                                        },
-                                        label = { Text(stringResource(R.string.tab_day)) },
-                                        colors = navColors,
-                                        modifier = Modifier.testTag("nav_tab_day")
-                                    )
-                                    NavigationBarItem(
-                                        selected = activeTab == AppTab.WEEK_GRID,
-                                        onClick = { viewModel.selectTab(AppTab.WEEK_GRID) },
-                                        icon = {
-                                            Icon(
-                                                imageVector = Icons.Rounded.CalendarViewWeek,
-                                                contentDescription = stringResource(R.string.tab_week)
-                                            )
-                                        },
-                                        label = { Text(stringResource(R.string.tab_week)) },
-                                        colors = navColors,
-                                        modifier = Modifier.testTag("nav_tab_week")
-                                    )
-                                    NavigationBarItem(
-                                        selected = activeTab == AppTab.MONTH,
-                                        onClick = { viewModel.selectTab(AppTab.MONTH) },
-                                        icon = {
-                                            Icon(
-                                                imageVector = Icons.Rounded.CalendarMonth,
-                                                contentDescription = stringResource(R.string.tab_month)
-                                            )
-                                        },
-                                        label = { Text(stringResource(R.string.tab_month)) },
-                                        colors = navColors,
-                                        modifier = Modifier.testTag("nav_tab_month")
-                                    )
-                                    NavigationBarItem(
-                                        selected = activeTab == AppTab.STATS,
-                                        onClick = { viewModel.selectTab(AppTab.STATS) },
-                                        icon = {
-                                            Icon(
-                                                imageVector = Icons.Rounded.BarChart,
-                                                contentDescription = stringResource(R.string.tab_stats)
-                                            )
-                                        },
-                                        label = { Text(stringResource(R.string.tab_stats)) },
-                                        colors = navColors,
-                                        modifier = Modifier.testTag("nav_tab_stats")
-                                    )
-                                    NavigationBarItem(
-                                        selected = activeTab == AppTab.SETTINGS,
-                                        onClick = { viewModel.selectTab(AppTab.SETTINGS) },
-                                        icon = {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Settings,
-                                                contentDescription = stringResource(R.string.tab_settings)
-                                            )
-                                        },
-                                        label = { Text(stringResource(R.string.tab_settings)) },
-                                        colors = navColors,
-                                        modifier = Modifier.testTag("nav_tab_settings")
-                                    )
-                                }
-                            }
-                        }
-                    ) { outerPadding ->
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(outerPadding)
-                        ) {
+                    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                        val useNavigationRail = maxWidth >= 600.dp
+
+                        val tabContent: @Composable () -> Unit = {
                             when (activeTab) {
                                 AppTab.DAY -> {
                                     DashboardScreen(
@@ -608,6 +572,8 @@ private fun AuthenticatedTutorApp(
                                         onOpenSettings = { viewModel.selectTab(AppTab.SETTINGS) },
                                         onOpenSearch = viewModel::openSearch,
                                         onOpenShareAvailability = viewModel::openShareAvailability,
+                                        unreadNotificationCount = unreadNotificationCount,
+                                        onOpenNotificationsLog = { showNotificationsLog = true },
                                         onConnectOrSyncGoogleCalendar = requestGoogleCalendarConnectWithTag,
                                         onSyncAllCalendars = { viewModel.syncAllCalendars(silent = false) },
                                         onPullToRefresh = triggerPullToRefresh,
@@ -638,6 +604,8 @@ private fun AuthenticatedTutorApp(
                                         onSwitchToMonth = { viewModel.selectTab(AppTab.MONTH) },
                                         onOpenSearch = viewModel::openSearch,
                                         onOpenShareAvailability = viewModel::openShareAvailability,
+                                        unreadNotificationCount = unreadNotificationCount,
+                                        onOpenNotificationsLog = { showNotificationsLog = true },
                                         onPullToRefresh = triggerPullToRefresh,
                                         onAddBlock = { viewModel.openNewBlockEditor(dateIst = workspace.selectedDateIst) },
                                         onTapEmptySlot = { date, startMin, endMin ->
@@ -656,6 +624,7 @@ private fun AuthenticatedTutorApp(
                                 AppTab.MONTH -> {
                                     MonthCalendarScreen(
                                         data = workspace,
+                                        nowInstant = nowInstant,
                                         isPullRefreshing = isPullRefreshing,
                                         snackbarHostState = snackbarHostState,
                                         onSelectDate = viewModel::selectDate,
@@ -664,6 +633,8 @@ private fun AuthenticatedTutorApp(
                                         onOpenDayViewForSelectedDate = { viewModel.selectTab(AppTab.DAY) },
                                         onOpenSearch = viewModel::openSearch,
                                         onOpenShareAvailability = viewModel::openShareAvailability,
+                                        unreadNotificationCount = unreadNotificationCount,
+                                        onOpenNotificationsLog = { showNotificationsLog = true },
                                         onPullToRefresh = triggerPullToRefresh,
                                         onAddBlock = { viewModel.openNewBlockEditor(dateIst = workspace.selectedDateIst) },
                                         onTapBlock = viewModel::openEditBlockEditor,
@@ -679,7 +650,9 @@ private fun AuthenticatedTutorApp(
                                         blocks = workspace.blocks,
                                         todayIst = todayIst,
                                         onOpenSearch = viewModel::openSearch,
-                                        onOpenShare = viewModel::openShareAvailability
+                                        onOpenShare = viewModel::openShareAvailability,
+                                        unreadNotificationCount = unreadNotificationCount,
+                                        onOpenNotificationsLog = { showNotificationsLog = true }
                                     )
                                 }
 
@@ -700,6 +673,13 @@ private fun AuthenticatedTutorApp(
                                         onUpdateReminderSettings = viewModel::updateReminderSettings,
                                         onUpdateAlarmSettings = viewModel::updateAlarmSettings,
                                         onToggleAutoRefresh = viewModel::setAutoRefreshEnabled,
+                                        onSetWeekStartDay = viewModel::setWeekStartDay,
+                                        onToggleAutoUpdate = viewModel::setAutoUpdateEnabled,
+                                        onManualUpdateCheck = { runUpdateCheck(true) },
+                                        isCheckingUpdate = isCheckingUpdate,
+                                        lastUpdateStatus = lastUpdateStatus,
+                                        unreadNotificationCount = unreadNotificationCount,
+                                        onOpenNotificationsLog = { showNotificationsLog = true },
                                         onConnectOrSyncGoogleCalendar = requestGoogleCalendarConnectWithTag,
                                         onDisconnectGoogleCalendar = viewModel::disconnectGoogleCalendar,
                                         onChangeGoogleSourceTag = { tagId ->
@@ -723,6 +703,141 @@ private fun AuthenticatedTutorApp(
                                             signOutUser(credentialManager, scope)
                                         }
                                     )
+                                }
+                            }
+                        }
+
+                        if (useNavigationRail) {
+                            Row(modifier = Modifier.fillMaxSize()) {
+                                val railColors = NavigationRailItemDefaults.colors(
+                                    selectedIconColor = palette.accentDark,
+                                    selectedTextColor = palette.accentDark,
+                                    indicatorColor = palette.accentSoft,
+                                    unselectedIconColor = palette.inkMuted,
+                                    unselectedTextColor = palette.inkMuted
+                                )
+                                NavigationRail(
+                                    containerColor = palette.surface,
+                                    modifier = Modifier
+                                        .fillMaxHeight()
+                                        .statusBarsPadding()
+                                ) {
+                                    Spacer(modifier = Modifier.height(12.dp))
+                                    NavigationRailItem(
+                                        selected = activeTab == AppTab.DAY,
+                                        onClick = { viewModel.selectTab(AppTab.DAY) },
+                                        icon = { Icon(Icons.Rounded.Today, contentDescription = stringResource(R.string.tab_day)) },
+                                        label = { Text(stringResource(R.string.tab_day)) },
+                                        colors = railColors,
+                                        modifier = Modifier.testTag("nav_tab_day")
+                                    )
+                                    NavigationRailItem(
+                                        selected = activeTab == AppTab.WEEK_GRID,
+                                        onClick = { viewModel.selectTab(AppTab.WEEK_GRID) },
+                                        icon = { Icon(Icons.Rounded.CalendarViewWeek, contentDescription = stringResource(R.string.tab_week)) },
+                                        label = { Text(stringResource(R.string.tab_week)) },
+                                        colors = railColors,
+                                        modifier = Modifier.testTag("nav_tab_week")
+                                    )
+                                    NavigationRailItem(
+                                        selected = activeTab == AppTab.MONTH,
+                                        onClick = { viewModel.selectTab(AppTab.MONTH) },
+                                        icon = { Icon(Icons.Rounded.CalendarMonth, contentDescription = stringResource(R.string.tab_month)) },
+                                        label = { Text(stringResource(R.string.tab_month)) },
+                                        colors = railColors,
+                                        modifier = Modifier.testTag("nav_tab_month")
+                                    )
+                                    NavigationRailItem(
+                                        selected = activeTab == AppTab.STATS,
+                                        onClick = { viewModel.selectTab(AppTab.STATS) },
+                                        icon = { Icon(Icons.Rounded.BarChart, contentDescription = stringResource(R.string.tab_stats)) },
+                                        label = { Text(stringResource(R.string.tab_stats)) },
+                                        colors = railColors,
+                                        modifier = Modifier.testTag("nav_tab_stats")
+                                    )
+                                    NavigationRailItem(
+                                        selected = activeTab == AppTab.SETTINGS,
+                                        onClick = { viewModel.selectTab(AppTab.SETTINGS) },
+                                        icon = { Icon(Icons.Rounded.Settings, contentDescription = stringResource(R.string.tab_settings)) },
+                                        label = { Text(stringResource(R.string.tab_settings)) },
+                                        colors = railColors,
+                                        modifier = Modifier.testTag("nav_tab_settings")
+                                    )
+                                }
+                                VerticalDivider(color = palette.border)
+                                Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                                    tabContent()
+                                }
+                            }
+                        } else {
+                            Scaffold(
+                                containerColor = palette.background,
+                                contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                                bottomBar = {
+                                    Column {
+                                        HorizontalDivider(color = palette.border)
+                                        NavigationBar(
+                                            containerColor = palette.surface,
+                                            tonalElevation = 0.dp,
+                                            windowInsets = WindowInsets.navigationBars
+                                        ) {
+                                            val navColors = NavigationBarItemDefaults.colors(
+                                                selectedIconColor = palette.accentDark,
+                                                selectedTextColor = palette.accentDark,
+                                                indicatorColor = palette.accentSoft,
+                                                unselectedIconColor = palette.inkMuted,
+                                                unselectedTextColor = palette.inkMuted
+                                            )
+                                            NavigationBarItem(
+                                                selected = activeTab == AppTab.DAY,
+                                                onClick = { viewModel.selectTab(AppTab.DAY) },
+                                                icon = { Icon(Icons.Rounded.Today, contentDescription = stringResource(R.string.tab_day)) },
+                                                label = { Text(stringResource(R.string.tab_day)) },
+                                                colors = navColors,
+                                                modifier = Modifier.testTag("nav_tab_day")
+                                            )
+                                            NavigationBarItem(
+                                                selected = activeTab == AppTab.WEEK_GRID,
+                                                onClick = { viewModel.selectTab(AppTab.WEEK_GRID) },
+                                                icon = { Icon(Icons.Rounded.CalendarViewWeek, contentDescription = stringResource(R.string.tab_week)) },
+                                                label = { Text(stringResource(R.string.tab_week)) },
+                                                colors = navColors,
+                                                modifier = Modifier.testTag("nav_tab_week")
+                                            )
+                                            NavigationBarItem(
+                                                selected = activeTab == AppTab.MONTH,
+                                                onClick = { viewModel.selectTab(AppTab.MONTH) },
+                                                icon = { Icon(Icons.Rounded.CalendarMonth, contentDescription = stringResource(R.string.tab_month)) },
+                                                label = { Text(stringResource(R.string.tab_month)) },
+                                                colors = navColors,
+                                                modifier = Modifier.testTag("nav_tab_month")
+                                            )
+                                            NavigationBarItem(
+                                                selected = activeTab == AppTab.STATS,
+                                                onClick = { viewModel.selectTab(AppTab.STATS) },
+                                                icon = { Icon(Icons.Rounded.BarChart, contentDescription = stringResource(R.string.tab_stats)) },
+                                                label = { Text(stringResource(R.string.tab_stats)) },
+                                                colors = navColors,
+                                                modifier = Modifier.testTag("nav_tab_stats")
+                                            )
+                                            NavigationBarItem(
+                                                selected = activeTab == AppTab.SETTINGS,
+                                                onClick = { viewModel.selectTab(AppTab.SETTINGS) },
+                                                icon = { Icon(Icons.Rounded.Settings, contentDescription = stringResource(R.string.tab_settings)) },
+                                                label = { Text(stringResource(R.string.tab_settings)) },
+                                                colors = navColors,
+                                                modifier = Modifier.testTag("nav_tab_settings")
+                                            )
+                                        }
+                                    }
+                                }
+                            ) { outerPadding ->
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(outerPadding)
+                                ) {
+                                    tabContent()
                                 }
                             }
                         }
@@ -804,6 +919,16 @@ private fun AuthenticatedTutorApp(
                                 scope = scopeChoice
                             )
                         }
+                    )
+                }
+
+                // Notification Log Dialog (Bell Icon in top right)
+                if (showNotificationsLog) {
+                    NotificationLogDialog(
+                        entries = notificationLogEntries,
+                        onDismiss = { showNotificationsLog = false },
+                        onMarkAllRead = { NotificationLogStore.markAllRead(context) },
+                        onClearAll = { NotificationLogStore.clearAll(context) }
                     )
                 }
 

@@ -349,7 +349,17 @@ test("Owner can CRUD SINGLE and WEEKLY blocks referencing existing source; orpha
       alarmMinutesBefore: 10,
       alarmToneUri: "",
       alarmToneTitle: "Default Alarm",
+      autoUpdateEnabled: false,
+      weekStartDay: "SUNDAY",
       updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Invalid weekStartDay rejected
+  await assertFails(
+    settingsRef.update({
+      weekStartDay: "FUNDAY",
+      updatedAt: new Date(Date.now() - 450),
     })
   );
 

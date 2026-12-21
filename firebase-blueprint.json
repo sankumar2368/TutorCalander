@@ -90,6 +90,15 @@
           "type": "boolean",
           "description": "Whether battery-safe 30-second foreground calendar auto-refresh is enabled."
         },
+        "autoUpdateEnabled": {
+          "type": "boolean",
+          "description": "Whether automatic app update checking on launch is enabled."
+        },
+        "weekStartDay": {
+          "type": "string",
+          "enum": ["MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY"],
+          "description": "First day of the week used across Day, Week, Month, and Working Hours views."
+        },
         "tutorialCompleted": {
           "type": "boolean",
           "description": "Whether the tutor has completed the first-launch onboarding tutorial."

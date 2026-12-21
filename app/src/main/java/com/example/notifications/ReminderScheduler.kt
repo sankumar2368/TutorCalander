@@ -202,8 +202,25 @@ object ReminderScheduler {
         notificationId: Int,
         title: String,
         body: String,
-        toneUriString: String
+        toneUriString: String,
+        logType: NotificationLogType = NotificationLogType.REMINDER,
+        studentDetail: String = "",
+        companyName: String = "",
+        tutorTimeText: String = "",
+        studentTimeText: String = ""
     ): Boolean {
+        // Always record in the notification log with the exact pop-up time
+        NotificationLogStore.append(
+            context = context,
+            type = logType,
+            title = title,
+            body = body,
+            studentDetail = studentDetail,
+            companyName = companyName,
+            tutorTimeText = tutorTimeText,
+            studentTimeText = studentTimeText
+        )
+
         if (!hasNotificationPermission(context)) {
             Log.w(TAG, "POST_NOTIFICATIONS not granted; skipping heads-up notification")
             return false
@@ -226,11 +243,14 @@ object ReminderScheduler {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val subText = companyName.takeIf { it.isNotBlank() }
+
         val builder = NotificationCompat.Builder(context, channelId)
             .setSmallIcon(R.drawable.ic_notification_calendar)
             .setContentTitle(title)
             .setContentText(body)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setSubText(subText)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body).setBigContentTitle(title))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_REMINDER)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
@@ -309,18 +329,32 @@ object ReminderScheduler {
 
         val first = newBlocks.first()
         val srcName = sourcesById[first.sourceId]?.name ?: "Synced Calendar"
-        val timeRange = "${TimeZoneCatalog.formatMinutesOfDay(first.startMinuteIst)}–${TimeZoneCatalog.formatMinutesOfDay(first.endMinuteIst)} IST"
+        val dateObj = first.dateIso?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+            ?: LocalDate.now(TimeZoneCatalog.IST_ZONE)
+        val tutorTime = "${TimeZoneCatalog.formatMinutesOfDay(first.startMinuteIst)}–${TimeZoneCatalog.formatMinutesOfDay(first.endMinuteIst)} IST"
+        val studentTzId = first.studentTimeZoneId?.takeIf { it.isNotBlank() && it != TimeZoneCatalog.IST_ZONE.id }
+            ?: settings.selectedTimeZoneIds.firstOrNull { it.isNotBlank() && it != TimeZoneCatalog.IST_ZONE.id }
+        val studentTime = studentTzId?.let { tzId ->
+            runCatching {
+                val conv = TimeZoneCatalog.convertIstIntervalToZone(dateObj, first.startMinuteIst, first.endMinuteIst, tzId)
+                "${conv.shortCode}: ${conv.rangeWithAbbrev}"
+            }.getOrNull()
+        }.orEmpty()
 
         val title = if (newBlocks.size == 1) {
-            "New Session Assigned · ${first.title}"
+            "New Session · ${first.title}"
         } else {
             "${newBlocks.size} New Sessions Synced"
         }
-        val body = if (newBlocks.size == 1) {
-            val datePrefix = first.dateIso?.let { "$it · " } ?: ""
-            "$srcName · $datePrefix$timeRange (reminder scheduled)"
-        } else {
-            "Includes ${first.title} ($srcName · $timeRange) and ${newBlocks.size - 1} more. Reminders scheduled."
+        val body = buildString {
+            append("Company: ").append(srcName)
+            append("\nTutor: ").append(tutorTime)
+            if (studentTime.isNotBlank()) append("\nStudent: ").append(studentTime)
+            if (newBlocks.size == 1 && first.notes.isNotBlank()) {
+                append("\nDetails: ").append(first.notes.take(120))
+            } else if (newBlocks.size > 1) {
+                append("\nIncludes ${first.title} and ${newBlocks.size - 1} more.")
+            }
         }
 
         showHeadsUpReminder(
@@ -328,7 +362,12 @@ object ReminderScheduler {
             notificationId = 4850,
             title = title,
             body = body,
-            toneUriString = settings.reminderToneUri
+            toneUriString = settings.reminderToneUri,
+            logType = NotificationLogType.SYNC,
+            studentDetail = first.title,
+            companyName = srcName,
+            tutorTimeText = tutorTime,
+            studentTimeText = studentTime
         )
     }
 
@@ -379,12 +418,21 @@ object ReminderScheduler {
             val triggerAtMs: Long,
             val startMs: Long,
             val title: String,
-            val body: String
+            val body: String,
+            val studentDetail: String,
+            val companyName: String,
+            val tutorTimeText: String,
+            val studentTimeText: String
         )
+
+        val fallbackSecondaryTz = settings.selectedTimeZoneIds.firstOrNull {
+            it.isNotBlank() && it != TimeZoneCatalog.IST_ZONE.id
+        }
 
         val planned = mutableListOf<PlannedAlarm>()
         for (date in candidateDates) {
             val dayBlocks = blocks.filter { AvailabilityEngine.occursOnDate(it, date) }
+            val dateShort = TimeZoneCatalog.formatShortDate(date)
             for (block in dayBlocks) {
                 val startZdt = ZonedDateTime.of(
                     date,
@@ -394,34 +442,51 @@ object ReminderScheduler {
                 val startMs = startZdt.toInstant().toEpochMilli()
                 val triggerMs = startMs - leadMinutes * 60_000L
                 val sourceName = sourcesById[block.sourceId]?.name ?: "Blocked"
-                val istTimeRange = "${TimeZoneCatalog.formatMinutesOfDay(block.startMinuteIst)}–${TimeZoneCatalog.formatMinutesOfDay(block.endMinuteIst)} IST"
-                val studentZoneSuffix = block.studentTimeZoneId
+                val tutorTimeText = "$dateShort · ${TimeZoneCatalog.formatMinutesOfDay(block.startMinuteIst)}–${TimeZoneCatalog.formatMinutesOfDay(block.endMinuteIst)} IST"
+                val studentTzId = block.studentTimeZoneId
                     ?.takeIf { it.isNotBlank() && it != TimeZoneCatalog.IST_ZONE.id }
-                    ?.let { tzId ->
-                        runCatching {
-                            val converted = TimeZoneCatalog.convertIstIntervalToZone(
-                                istDate = date,
-                                startMinuteIst = block.startMinuteIst,
-                                endMinuteIst = block.endMinuteIst,
-                                targetZoneIdStr = tzId
-                            )
-                            " (${converted.rangeWithAbbrev})"
-                        }.getOrNull()
+                    ?: fallbackSecondaryTz
+                val studentTimeText = studentTzId?.let { tzId ->
+                    runCatching {
+                        val converted = TimeZoneCatalog.convertIstIntervalToZone(
+                            istDate = date,
+                            startMinuteIst = block.startMinuteIst,
+                            endMinuteIst = block.endMinuteIst,
+                            targetZoneIdStr = tzId
+                        )
+                        val shift = if (converted.dayShiftLabel.isNotEmpty()) " (${converted.dayShiftLabel})" else ""
+                        "${converted.shortCode}: ${converted.rangeWithAbbrev}$shift"
+                    }.getOrNull()
+                }.orEmpty()
+
+                val notesSnippet = block.notes.trim().take(110)
+                val richBody = buildString {
+                    append("Student/Session: ").append(block.title)
+                    append("\nCompany: ").append(sourceName)
+                    append("\nTutor: ").append(tutorTimeText)
+                    if (studentTimeText.isNotBlank()) {
+                        append("\nStudent: ").append(studentTimeText)
                     }
-                    ?: ""
-                val timeRange = "$istTimeRange$studentZoneSuffix"
+                    if (notesSnippet.isNotBlank()) {
+                        append("\nNotes: ").append(notesSnippet)
+                    }
+                }
                 val dedupKey = "${block.id.ifBlank { block.title }}_${date}_${block.startMinuteIst}_$leadMinutes"
 
                 if (nowMs in triggerMs until startMs) {
-                    // Already inside the reminder window before session starts -> notify immediately once
                     if (markAsNotifiedIfNew(context, dedupKey)) {
                         val minsLeft = ((startMs - nowMs) / 60_000L).coerceAtLeast(1L)
                         showHeadsUpReminder(
                             context = context,
                             notificationId = BASE_REQUEST_CODE + abs(dedupKey.hashCode()) % 500,
-                            title = "Starting in $minsLeft min · ${block.title}",
-                            body = "$sourceName · $timeRange",
-                            toneUriString = settings.reminderToneUri
+                            title = "In $minsLeft min · ${block.title} [$sourceName]",
+                            body = richBody,
+                            toneUriString = settings.reminderToneUri,
+                            logType = NotificationLogType.REMINDER,
+                            studentDetail = block.title,
+                            companyName = sourceName,
+                            tutorTimeText = tutorTimeText,
+                            studentTimeText = studentTimeText
                         )
                     }
                 } else if (triggerMs in (nowMs + 2_000L)..horizonMs) {
@@ -430,8 +495,12 @@ object ReminderScheduler {
                             dedupKey = dedupKey,
                             triggerAtMs = triggerMs,
                             startMs = startMs,
-                            title = "In $leadMinutes min · ${block.title}",
-                            body = "$sourceName · $timeRange"
+                            title = "In $leadMinutes min · ${block.title} [$sourceName]",
+                            body = richBody,
+                            studentDetail = block.title,
+                            companyName = sourceName,
+                            tutorTimeText = tutorTimeText,
+                            studentTimeText = studentTimeText
                         )
                     )
                 }
@@ -449,6 +518,10 @@ object ReminderScheduler {
                     putExtra(SessionReminderReceiver.EXTRA_BODY, alarm.body)
                     putExtra(SessionReminderReceiver.EXTRA_TONE_URI, settings.reminderToneUri)
                     putExtra(SessionReminderReceiver.EXTRA_NOTIF_ID, reqCode)
+                    putExtra(SessionReminderReceiver.EXTRA_STUDENT_DETAIL, alarm.studentDetail)
+                    putExtra(SessionReminderReceiver.EXTRA_COMPANY_NAME, alarm.companyName)
+                    putExtra(SessionReminderReceiver.EXTRA_TUTOR_TIME, alarm.tutorTimeText)
+                    putExtra(SessionReminderReceiver.EXTRA_STUDENT_TIME, alarm.studentTimeText)
                 }
                 val pi = PendingIntent.getBroadcast(
                     context,

@@ -623,6 +623,34 @@ class TutorCalendarViewModel(
         }
     }
 
+    fun setAutoUpdateEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.patchSettings(currentUserId, mapOf("autoUpdateEnabled" to enabled))
+                .onSuccess {
+                    _snackbarMessage.tryEmit(
+                        if (enabled) "Auto-update checks enabled"
+                        else "Auto-update checks disabled (manual only)"
+                    )
+                }
+                .onFailure {
+                    _snackbarMessage.tryEmit(it.localizedMessage ?: "Failed to update preference")
+                }
+        }
+    }
+
+    fun setWeekStartDay(day: java.time.DayOfWeek) {
+        viewModelScope.launch {
+            repository.patchSettings(currentUserId, mapOf("weekStartDay" to day.name))
+                .onSuccess {
+                    val label = day.name.lowercase().replaceFirstChar { it.uppercase() }
+                    _snackbarMessage.tryEmit("Week now starts on $label")
+                }
+                .onFailure {
+                    _snackbarMessage.tryEmit(it.localizedMessage ?: "Failed to update week start day")
+                }
+        }
+    }
+
     fun updateGoogleCalendarSourceTag(sourceId: String, triggerResync: Boolean = true) {
         viewModelScope.launch {
             repository.updateCalendarSyncMetadata(

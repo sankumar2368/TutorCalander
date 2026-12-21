@@ -82,6 +82,8 @@ service cloud.firestore {
              (!('alarmToneUri' in data) || (data.alarmToneUri is string && data.alarmToneUri.size() <= 512)) &&
              (!('alarmToneTitle' in data) || (data.alarmToneTitle is string && data.alarmToneTitle.size() <= 80)) &&
              (!('autoRefreshEnabled' in data) || data.autoRefreshEnabled is bool) &&
+             (!('autoUpdateEnabled' in data) || data.autoUpdateEnabled is bool) &&
+             (!('weekStartDay' in data) || data.weekStartDay in ['MONDAY', 'TUESDAY', 'WEDNESDAY', 'THURSDAY', 'FRIDAY', 'SATURDAY', 'SUNDAY']) &&
              (!('tutorialCompleted' in data) || data.tutorialCompleted is bool) &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
@@ -149,6 +151,52 @@ service cloud.firestore {
              data.updatedAt <= request.time;
     }
 
+    function isValidSettingsChangedFields(data, changed) {
+      return (!('selectedTimeZoneIds' in changed) || (data.selectedTimeZoneIds is list && data.selectedTimeZoneIds.size() <= 24)) &&
+             (!('customTimeZoneIds' in changed) || (data.customTimeZoneIds is list && data.customTimeZoneIds.size() <= 32)) &&
+             (!('seededDefaults' in changed) || data.seededDefaults is bool) &&
+             (!('googleCalendarSyncEnabled' in changed) || data.googleCalendarSyncEnabled is bool) &&
+             (!('googleCalendarSourceId' in changed) || (data.googleCalendarSourceId is string && data.googleCalendarSourceId.size() <= 128)) &&
+             (!('calendarIcsUrl' in changed) || (data.calendarIcsUrl is string && data.calendarIcsUrl.size() <= 1000 && (data.calendarIcsUrl == '' || data.calendarIcsUrl.matches('^https://.*')))) &&
+             (!('calendarLinks' in changed) || (data.calendarLinks is list && data.calendarLinks.size() <= 12 && (data.calendarLinks.size() == 0 || isValidCalendarLink(data.calendarLinks[0])))) &&
+             (!('lastCalendarSyncAt' in changed) || (data.lastCalendarSyncAt is int && data.lastCalendarSyncAt >= 0)) &&
+             (!('themeId' in changed) || data.themeId in ['DAYLIGHT_STUDIO', 'JAIPUR_TERRACOTTA', 'ROYAL_INDIGO', 'MIDNIGHT_SLATE', 'EMERALD_GARDEN', 'SAFFRON_LOTUS', 'PEACOCK_TEAL', 'OBSIDIAN_GOLD']) &&
+             (!('reminderEnabled' in changed) || data.reminderEnabled is bool) &&
+             (!('reminderMinutesBefore' in changed) || (data.reminderMinutesBefore is int && data.reminderMinutesBefore >= 1 && data.reminderMinutesBefore <= 180)) &&
+             (!('reminderToneUri' in changed) || (data.reminderToneUri is string && data.reminderToneUri.size() <= 512)) &&
+             (!('reminderToneTitle' in changed) || (data.reminderToneTitle is string && data.reminderToneTitle.size() <= 80)) &&
+             (!('alarmEnabled' in changed) || data.alarmEnabled is bool) &&
+             (!('alarmMinutesBefore' in changed) || (data.alarmMinutesBefore is int && data.alarmMinutesBefore >= 1 && data.alarmMinutesBefore <= 180)) &&
+             (!('alarmToneUri' in changed) || (data.alarmToneUri is string && data.alarmToneUri.size() <= 512)) &&
+             (!('alarmToneTitle' in changed) || (data.alarmToneTitle is string && data.alarmToneTitle.size() <= 80)) &&
+             (!('autoRefreshEnabled' in changed) || data.autoRefreshEnabled is bool) &&
+             (!('autoUpdateEnabled' in changed) || data.autoUpdateEnabled is bool) &&
+             (!('weekStartDay' in changed) || data.weekStartDay in ['MONDAY', 'TUESDAY', 'WEDNESDAY', 'THURSDAY', 'FRIDAY', 'SATURDAY', 'SUNDAY']) &&
+             (!('tutorialCompleted' in changed) || data.tutorialCompleted is bool) &&
+             (!('workingHours' in changed) || isValidWorkingHours(data.workingHours)) &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidSettingsUpdate(data, oldData, changed, userId) {
+      return data.userId == oldData.userId &&
+             data.userId == userId &&
+             data.primaryTimeZoneId == 'Asia/Kolkata' &&
+             data.createdAt == oldData.createdAt &&
+             changed.hasOnly([
+               'selectedTimeZoneIds', 'customTimeZoneIds', 'workingHours',
+               'seededDefaults',
+               'googleCalendarSyncEnabled', 'googleCalendarSourceId',
+               'calendarIcsUrl', 'calendarLinks', 'lastCalendarSyncAt',
+               'themeId', 'reminderEnabled', 'reminderMinutesBefore',
+               'reminderToneUri', 'reminderToneTitle',
+               'alarmEnabled', 'alarmMinutesBefore',
+               'alarmToneUri', 'alarmToneTitle',
+               'autoRefreshEnabled', 'autoUpdateEnabled', 'weekStartDay', 'tutorialCompleted',
+               'updatedAt'
+             ]) &&
+             isValidSettingsChangedFields(data, changed);
+    }
+
     // Tutor Settings: /users/{userId}/settings/{settingId}
     match /users/{userId}/settings/{settingId} {
       allow get: if isOwner(userId) && isValidId(userId) && isValidId(settingId);
@@ -171,7 +219,7 @@ service cloud.firestore {
                          'reminderToneUri', 'reminderToneTitle',
                          'alarmEnabled', 'alarmMinutesBefore',
                          'alarmToneUri', 'alarmToneTitle',
-                         'autoRefreshEnabled', 'tutorialCompleted',
+                         'autoRefreshEnabled', 'autoUpdateEnabled', 'weekStartDay', 'tutorialCompleted',
                          'createdAt', 'updatedAt'
                        ]) &&
                        isValidTutorSettingsCore(request.resource.data, userId) &&
@@ -180,23 +228,12 @@ service cloud.firestore {
       allow update: if isOwner(userId) &&
                        isValidId(userId) &&
                        settingId == 'profile' &&
-                       request.resource.data.userId == resource.data.userId &&
-                       request.resource.data.createdAt == resource.data.createdAt &&
-                       request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-                         'selectedTimeZoneIds', 'customTimeZoneIds', 'workingHours',
-                         'seededDefaults',
-                         'googleCalendarSyncEnabled', 'googleCalendarSourceId',
-                         'calendarIcsUrl', 'calendarLinks', 'lastCalendarSyncAt',
-                         'themeId', 'reminderEnabled', 'reminderMinutesBefore',
-                         'reminderToneUri', 'reminderToneTitle',
-                         'alarmEnabled', 'alarmMinutesBefore',
-                         'alarmToneUri', 'alarmToneTitle',
-                         'autoRefreshEnabled', 'tutorialCompleted',
-                         'updatedAt'
-                       ]) &&
-                       isValidTutorSettingsCore(request.resource.data, userId) &&
-                       (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['workingHours']) ||
-                        isValidWorkingHours(request.resource.data.workingHours));
+                       isValidSettingsUpdate(
+                         request.resource.data,
+                         resource.data,
+                         request.resource.data.diff(resource.data).affectedKeys(),
+                         userId
+                       );
 
       allow delete: if isOwner(userId) && isValidId(userId) && isValidId(settingId);
     }

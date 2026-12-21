@@ -6,7 +6,36 @@ import com.example.model.RecurrenceType
 import com.example.model.ScheduleBlock
 import com.example.model.ScheduleSource
 import com.example.model.TutorSettings
+import java.time.DayOfWeek
+import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneId
+import java.time.temporal.TemporalAdjusters
+
+enum class SessionLiveStatus {
+    NONE,
+    LIVE,
+    UPCOMING
+}
+
+data class SessionOccurrenceKey(
+    val blockKey: String,
+    val dateIso: String,
+    val startMinuteIst: Int
+)
+
+data class IndexedScheduleBlocks(
+    val singleByDateIso: Map<String, List<ScheduleBlock>>,
+    val weeklyBlocks: List<ScheduleBlock>
+) {
+    fun blocksOnDate(dateIst: LocalDate): List<ScheduleBlock> {
+        val singles = singleByDateIso[dateIst.toString()].orEmpty()
+        val weeklies = weeklyBlocks.filter { AvailabilityEngine.occursOnDate(it, dateIst) }
+        return if (weeklies.isEmpty()) singles
+        else if (singles.isEmpty()) weeklies
+        else singles + weeklies
+    }
+}
 
 data class TimeMinuteRange(
     val startMinuteIst: Int,
@@ -69,6 +98,95 @@ data class ShareFormatOption(
 )
 
 object AvailabilityEngine {
+
+    private val IST_ZONE: ZoneId = ZoneId.of(PRIMARY_TIME_ZONE_ID)
+
+    fun blockKeyFor(block: ScheduleBlock): String = block.id.ifBlank {
+        "${block.title}_${block.startMinuteIst}_${block.endMinuteIst}"
+    }
+
+    fun weekStartFor(date: LocalDate, weekStartDay: DayOfWeek): LocalDate =
+        date.with(TemporalAdjusters.previousOrSame(weekStartDay))
+
+    fun weekdayOrderFrom(weekStartDay: DayOfWeek): List<DayOfWeek> =
+        (0L..6L).map { weekStartDay.plus(it) }
+
+    fun indexBlocks(blocks: List<ScheduleBlock>): IndexedScheduleBlocks {
+        val singles = HashMap<String, MutableList<ScheduleBlock>>()
+        val weeklies = mutableListOf<ScheduleBlock>()
+        for (block in blocks) {
+            if (block.recurrenceType == RecurrenceType.SINGLE) {
+                val key = block.dateIso ?: continue
+                singles.getOrPut(key) { mutableListOf() }.add(block)
+            } else {
+                weeklies.add(block)
+            }
+        }
+        return IndexedScheduleBlocks(singleByDateIso = singles, weeklyBlocks = weeklies)
+    }
+
+    /**
+     * Returns all ongoing sessions (`LIVE`) and the single earliest future session (`UPCOMING`)
+     * within [lookaheadDays] IST days from [nowInstant].
+     */
+    fun computeLiveAndUpcomingKeys(
+        blocks: List<ScheduleBlock>,
+        nowInstant: Instant,
+        lookaheadDays: Long = 7L
+    ): Pair<Set<SessionOccurrenceKey>, SessionOccurrenceKey?> {
+        if (blocks.isEmpty()) return emptySet<SessionOccurrenceKey>() to null
+        val nowMs = nowInstant.toEpochMilli()
+        val todayIst = nowInstant.atZone(IST_ZONE).toLocalDate()
+        val indexed = indexBlocks(blocks)
+
+        val liveKeys = mutableSetOf<SessionOccurrenceKey>()
+        var nextUpcomingKey: SessionOccurrenceKey? = null
+        var nextUpcomingStartMs = Long.MAX_VALUE
+
+        for (offset in 0L..lookaheadDays) {
+            val date = todayIst.plusDays(offset)
+            val dateIso = date.toString()
+            val dayStartEpochMs = date.atStartOfDay(IST_ZONE).toInstant().toEpochMilli()
+            val dayBlocks = indexed.blocksOnDate(date)
+            for (block in dayBlocks) {
+                val startMs = dayStartEpochMs + block.startMinuteIst * 60_000L
+                val endMs = dayStartEpochMs + block.endMinuteIst * 60_000L
+                val key = SessionOccurrenceKey(
+                    blockKey = blockKeyFor(block),
+                    dateIso = dateIso,
+                    startMinuteIst = block.startMinuteIst
+                )
+                if (nowMs in startMs until endMs) {
+                    liveKeys.add(key)
+                } else if (startMs > nowMs && startMs < nextUpcomingStartMs) {
+                    nextUpcomingStartMs = startMs
+                    nextUpcomingKey = key
+                }
+            }
+            if (offset >= 1L && nextUpcomingKey != null && nextUpcomingStartMs <= dayStartEpochMs + 86_400_000L) {
+                break
+            }
+        }
+        return liveKeys to nextUpcomingKey
+    }
+
+    fun sessionLiveStatus(
+        block: ScheduleBlock,
+        dateIst: LocalDate,
+        liveKeys: Set<SessionOccurrenceKey>,
+        nextUpcomingKey: SessionOccurrenceKey?
+    ): SessionLiveStatus {
+        val key = SessionOccurrenceKey(
+            blockKey = blockKeyFor(block),
+            dateIso = dateIst.toString(),
+            startMinuteIst = block.startMinuteIst
+        )
+        return when {
+            key in liveKeys -> SessionLiveStatus.LIVE
+            key == nextUpcomingKey -> SessionLiveStatus.UPCOMING
+            else -> SessionLiveStatus.NONE
+        }
+    }
 
     fun occursOnDate(block: ScheduleBlock, dateIst: LocalDate): Boolean {
         return when (block.recurrenceType) {

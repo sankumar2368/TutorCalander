@@ -260,6 +260,8 @@ class TutorCalendarRepository(
                         "alarmToneUri" to cleanAlarmToneUri,
                         "alarmToneTitle" to cleanAlarmToneTitle,
                         "autoRefreshEnabled" to settings.autoRefreshEnabled,
+                        "autoUpdateEnabled" to settings.autoUpdateEnabled,
+                        "weekStartDay" to settings.weekStartDay.name,
                         "tutorialCompleted" to settings.tutorialCompleted,
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
@@ -937,6 +939,8 @@ class TutorCalendarRepository(
             "alarmToneUri" to settings.alarmToneUri.take(512),
             "alarmToneTitle" to settings.alarmToneTitle.ifBlank { "Default Alarm" }.take(80),
             "autoRefreshEnabled" to settings.autoRefreshEnabled,
+            "autoUpdateEnabled" to settings.autoUpdateEnabled,
+            "weekStartDay" to settings.weekStartDay.name,
             "tutorialCompleted" to settings.tutorialCompleted,
             "createdAt" to FieldValue.serverTimestamp(),
             "updatedAt" to FieldValue.serverTimestamp()
@@ -1070,6 +1074,10 @@ class TutorCalendarRepository(
             alarmToneUri = data["alarmToneUri"] as? String ?: "",
             alarmToneTitle = (data["alarmToneTitle"] as? String)?.takeIf { it.isNotBlank() } ?: "Default Alarm",
             autoRefreshEnabled = data["autoRefreshEnabled"] as? Boolean ?: true,
+            autoUpdateEnabled = data["autoUpdateEnabled"] as? Boolean ?: true,
+            weekStartDay = (data["weekStartDay"] as? String)
+                ?.let { raw -> DayOfWeek.entries.firstOrNull { it.name == raw } }
+                ?: DayOfWeek.MONDAY,
             tutorialCompleted = data["tutorialCompleted"] as? Boolean ?: false,
             createdAt = snapshot.getTimestamp("createdAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE),
             updatedAt = snapshot.getTimestamp("updatedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
