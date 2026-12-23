@@ -191,11 +191,17 @@ class CalendarBackgroundSyncJobService : JobService() {
             }
         }
 
-        // Reconcile each .ics link feed
+        // Re-check latest enabled links before reconciling so links deleted mid-fetch are never restored
+        val latestSettings = repository.fetchWorkspaceSnapshot(userId).getOrNull()?.first ?: settings
+        val latestActiveLinkIds = latestSettings.effectiveCalendarLinks()
+            .filter { it.enabled }
+            .map { it.id }
+            .toSet()
+
+        // Reconcile each still-enabled .ics link feed using exact owner matching
         for ((link, parsed) in icsLinkResults) {
-            if (parsed == null) continue
+            if (parsed == null || link.id !in latestActiveLinkIds) continue
             runCatching {
-                val prefix = if (link.id == "legacy_ics") "ics:" else "ics:${link.id}:"
                 val summary = repository.reconcileSyncedEvents(
                     userId = userId,
                     origin = SyncOrigin.ICS_LINK,
@@ -203,7 +209,7 @@ class CalendarBackgroundSyncJobService : JobService() {
                     windowStartIst = windowStart,
                     windowEndIst = windowEndIcs,
                     defaultSourceId = link.sourceId,
-                    externalIdPrefixFilter = prefix
+                    icsLinkIdFilter = link.id
                 ).getOrNull()
                 if (summary != null) {
                     totalChanges += summary.addedCount + summary.updatedCount + summary.removedCount
@@ -211,6 +217,13 @@ class CalendarBackgroundSyncJobService : JobService() {
                 }
             }
         }
+
+        // Remove any orphaned ICS blocks from links that were removed or disabled
+        val orphanCleanupCount = repository.removeOrphanedIcsBlocks(
+            userId = userId,
+            activeLinkIds = latestActiveLinkIds
+        ).getOrDefault(0)
+        totalChanges += orphanCleanupCount
 
         if (totalChanges > 0) {
             repository.updateCalendarSyncMetadata(

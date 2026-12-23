@@ -100,6 +100,7 @@ import com.example.ui.theme.LocalTutorPalette
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.SourceSwatchPalette
 import com.example.ui.theme.parseHexColor
+import com.example.update.RemoteReleaseInfo
 import java.time.DayOfWeek
 import java.time.Instant
 import java.util.Locale
@@ -133,6 +134,8 @@ fun SettingsScreen(
     onManualUpdateCheck: () -> Unit = {},
     isCheckingUpdate: Boolean = false,
     lastUpdateStatus: String? = null,
+    availableRemoteUpdate: RemoteReleaseInfo? = null,
+    onViewRemoteUpdateDetails: () -> Unit = {},
     unreadNotificationCount: Int = 0,
     onOpenNotificationsLog: () -> Unit = {},
     onConnectOrSyncGoogleCalendar: () -> Unit,
@@ -241,6 +244,8 @@ fun SettingsScreen(
                         autoUpdateEnabled = settings.autoUpdateEnabled,
                         isCheckingUpdate = isCheckingUpdate,
                         lastUpdateStatus = lastUpdateStatus,
+                        availableRemoteUpdate = availableRemoteUpdate,
+                        onViewRemoteUpdateDetails = onViewRemoteUpdateDetails,
                         onToggleAutoUpdate = onToggleAutoUpdate,
                         onCheckForUpdate = onManualUpdateCheck,
                         onManualRefreshData = onSyncAllCalendars

@@ -446,3 +446,27 @@ test("Cross-user isolation: Bob cannot read or mutate Alice's settings, sources,
       .set(validSourcePayload(BOB_UID))
   );
 });
+
+test("app_meta/latest_release is read-only for signed-in users and denied for guests or client writes", async () => {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("app_meta").doc("latest_release").set({
+      versionName: "2.3.0",
+      versionCode: 4,
+      releaseDate: "Jan 2027",
+      title: "New Update Available",
+      highlights: ["Faster sync"],
+    });
+  });
+
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+
+  await assertSucceeds(aliceDb.collection("app_meta").doc("latest_release").get());
+  await assertFails(aliceDb.collection("app_meta").get());
+  await assertFails(aliceDb.collection("app_meta").doc("other_doc").get());
+  await assertFails(
+    aliceDb.collection("app_meta").doc("latest_release").set({ versionCode: 999 })
+  );
+  await assertFails(unauthDb.collection("app_meta").doc("latest_release").get());
+});
+

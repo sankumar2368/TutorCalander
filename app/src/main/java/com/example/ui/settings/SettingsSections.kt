@@ -88,6 +88,8 @@ import com.example.model.TutorSettings
 import com.example.notifications.AlarmToneOption
 import com.example.notifications.FirstClassAlarmManager
 import com.example.notifications.ReminderScheduler
+import com.example.ui.components.UpdateAvailableBanner
+import com.example.update.RemoteReleaseInfo
 import com.example.notifications.ReminderToneOption
 import com.example.sync.CalendarBackgroundSyncScheduler
 import com.example.ui.components.MandanaStampStrip
@@ -1918,12 +1920,15 @@ fun AppUpdateCard(
     autoUpdateEnabled: Boolean,
     isCheckingUpdate: Boolean,
     lastUpdateStatus: String?,
+    availableRemoteUpdate: RemoteReleaseInfo? = null,
+    onViewRemoteUpdateDetails: () -> Unit = {},
     onToggleAutoUpdate: (Boolean) -> Unit,
     onCheckForUpdate: () -> Unit,
     onManualRefreshData: () -> Unit
 ) {
     val palette = LocalTutorPalette.current
     var showReleaseNotes by remember { mutableStateOf(false) }
+    val currentRelease = remember { AppReleaseInfo.changelog.firstOrNull() }
 
     Card(
         shape = RoundedCornerShape(18.dp),
@@ -2007,6 +2012,43 @@ fun AppUpdateCard(
                     onCheckedChange = onToggleAutoUpdate,
                     modifier = Modifier.testTag("auto_update_switch")
                 )
+            }
+
+            if (availableRemoteUpdate != null) {
+                UpdateAvailableBanner(
+                    remote = availableRemoteUpdate,
+                    onViewDetails = onViewRemoteUpdateDetails
+                )
+            }
+
+            if (currentRelease != null) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = palette.background,
+                    border = BorderStroke(1.dp, palette.border),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Text(
+                            text = "What's New in v${currentRelease.versionName} (${currentRelease.releaseDate})",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.accentDark
+                        )
+                        currentRelease.highlights.take(3).forEach { highlight ->
+                            Text(
+                                text = "• $highlight",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.inkSecondary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
             }
 
             if (!lastUpdateStatus.isNullOrBlank()) {

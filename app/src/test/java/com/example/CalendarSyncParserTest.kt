@@ -156,5 +156,33 @@ class CalendarSyncParserTest {
         assertEquals("src_tutela", tagged.first().sourceId)
         assertEquals(com.example.model.BlockKind.COMPANY_BLOCK, tagged.first().blockKind)
     }
+
+    @Test
+    fun icsLinkMatcherHandlesLinkRemovalAndOrphanCleanupWithoutTouchingOtherOrigins() {
+        val matcher = com.example.data.IcsLinkMatcher
+
+        // Owner extraction
+        assertEquals("lnk_alpha", matcher.extractOwnerLinkId("ics:lnk_alpha:evt1@google.com"))
+        assertEquals("legacy_ics", matcher.extractOwnerLinkId("ics:evt-legacy@google.com"))
+        assertEquals(null, matcher.extractOwnerLinkId("gcal_evt_123"))
+        assertEquals(null, matcher.extractOwnerLinkId("ics:"))
+
+        // Legacy link must NOT match namespaced links
+        assertEquals(true, matcher.matchesLink("ics:evt-legacy@google.com", "legacy_ics"))
+        assertFalse(matcher.matchesLink("ics:lnk_alpha:evt1@google.com", "legacy_ics"))
+        assertEquals(true, matcher.matchesLink("ics:lnk_alpha:evt1@google.com", "lnk_alpha"))
+        assertFalse(matcher.matchesLink("ics:lnk_beta:evt1@google.com", "lnk_alpha"))
+
+        // Orphan detection: deleted link removed, active link kept, Google & Manual untouched
+        val activeIds = setOf("lnk_alpha")
+        assertFalse(matcher.isOrphanedIcsBlock("ICS_LINK", "ics:lnk_alpha:evt1", activeIds))
+        assertEquals(true, matcher.isOrphanedIcsBlock("ICS_LINK", "ics:lnk_removed:evt2", activeIds))
+        assertEquals(true, matcher.isOrphanedIcsBlock("ICS_LINK", "ics:evt-legacy", activeIds))
+        assertEquals(true, matcher.isOrphanedIcsBlock("ICS_LINK", null, activeIds))
+        assertEquals(true, matcher.isOrphanedIcsBlock("ICS_LINK", "ics:lnk_alpha:evt1", emptySet()))
+        assertFalse(matcher.isOrphanedIcsBlock("GOOGLE_CALENDAR", "gcal_abc", emptySet()))
+        assertFalse(matcher.isOrphanedIcsBlock("MANUAL", null, emptySet()))
+    }
 }
+
 

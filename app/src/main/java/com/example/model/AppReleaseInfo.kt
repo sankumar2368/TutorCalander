@@ -20,6 +20,19 @@ object AppReleaseInfo {
 
     val changelog: List<AppReleaseNote> = listOf(
         AppReleaseNote(
+            versionName = "2.2.0",
+            versionCode = 3,
+            releaseDate = "Dec 2026",
+            highlights = listOf(
+                "Instant class block cleanup whenever an iCal (.ics) link is removed, paused, or added",
+                "Automatic removal of orphaned blocks left behind by previously deleted calendar links",
+                "Race-condition guard prevents background or foreground syncs from restoring deleted links",
+                "Exact link-ownership matching prevents legacy calendar links from colliding with new links",
+                "Installed-app Update Details & What's New popup showing version number, build, and release notes",
+                "Live remote update metadata check for notifying users when a newer version is published"
+            )
+        ),
+        AppReleaseNote(
             versionName = "2.1.0",
             versionCode = 2,
             releaseDate = "Dec 2026",

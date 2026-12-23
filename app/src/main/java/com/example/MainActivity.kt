@@ -90,6 +90,7 @@ import com.example.ui.blocks.BlockEditorDialog
 import com.example.ui.blocks.CancelBlockDialog
 import com.example.ui.blocks.RescheduleBlockDialog
 import com.example.ui.components.NotificationLogDialog
+import com.example.ui.components.UpdateDetailsDialog
 import com.example.ui.dashboard.DashboardScreen
 import com.example.ui.month.MonthCalendarScreen
 import com.example.ui.search.SearchScheduleScreen
@@ -101,6 +102,9 @@ import com.example.ui.theme.LocalTutorPalette
 import com.example.ui.theme.TutorCalendarTheme
 import com.example.ui.tutorial.OnboardingTutorialDialog
 import com.example.ui.week.WeekCalendarGridScreen
+import com.example.update.AppUpdateManager
+import com.example.update.RemoteReleaseInfo
+import com.example.update.UpdateCheckResult
 import com.example.viewmodel.AppTab
 import com.example.viewmodel.TutorCalendarViewModel
 import com.example.viewmodel.TutorUiState
@@ -169,6 +173,11 @@ private fun AuthenticatedTutorApp(
     val credentialManager = remember(context) { CredentialManager.create(context) }
     val snackbarHostState = remember { SnackbarHostState() }
 
+    val appDb = remember(context) {
+        val databaseId = context.getString(R.string.firestore_database_id)
+        FirebaseFirestore.getInstance(databaseId)
+    }
+
     val viewModel: TutorCalendarViewModel = viewModel(
         key = currentUserId,
         factory = viewModelFactory {
@@ -207,6 +216,9 @@ private fun AuthenticatedTutorApp(
     var showNotificationsLog by remember { mutableStateOf(false) }
     var isCheckingUpdate by remember { mutableStateOf(false) }
     var lastUpdateStatus by remember { mutableStateOf<String?>(null) }
+    var availableRemoteUpdate by remember { mutableStateOf<RemoteReleaseInfo?>(null) }
+    var activeUpdateDialog by remember { mutableStateOf<Pair<RemoteReleaseInfo, Boolean>?>(null) }
+    var checkedWhatsNewForSession by rememberSaveable(currentUserId) { mutableStateOf(false) }
     val notificationLogEntries by NotificationLogStore.entries.collectAsStateWithLifecycle()
     val unreadNotificationCount = remember(notificationLogEntries) {
         notificationLogEntries.count { !it.isRead }
@@ -332,24 +344,56 @@ private fun AuthenticatedTutorApp(
                 val checkedAt = Instant.now()
                     .atZone(TimeZoneCatalog.IST_ZONE)
                     .format(DateTimeFormatter.ofPattern("d MMM, h:mm a", Locale.US))
+                val remoteOutcome = AppUpdateManager.checkRemoteRelease(appDb)
                 viewModel.syncAllCalendars(silent = true)
-                delay(350L)
-                val statusMsg = "Up to date · ${AppReleaseInfo.currentVersionLabel} (Checked $checkedAt IST)"
-                lastUpdateStatus = statusMsg
-                isCheckingUpdate = false
-                if (showSnackbar) {
-                    viewModel.notifyMessage("App is up to date (${AppReleaseInfo.currentVersionLabel})")
+                when (remoteOutcome) {
+                    is UpdateCheckResult.UpdateAvailable -> {
+                        availableRemoteUpdate = remoteOutcome.remote
+                        lastUpdateStatus = "Update available: ${remoteOutcome.remote.versionLabel} (Checked $checkedAt IST)"
+                        if (showSnackbar) {
+                            activeUpdateDialog = remoteOutcome.remote to true
+                        }
+                    }
+                    is UpdateCheckResult.UpToDate -> {
+                        availableRemoteUpdate = null
+                        lastUpdateStatus = "Up to date · ${AppReleaseInfo.currentVersionLabel} (Checked $checkedAt IST)"
+                        if (showSnackbar) {
+                            activeUpdateDialog = AppUpdateManager.currentInstalledReleaseInfo() to false
+                        }
+                    }
+                    is UpdateCheckResult.CheckFailed -> {
+                        lastUpdateStatus = "Installed: ${AppReleaseInfo.currentVersionLabel} · Update check offline ($checkedAt IST)"
+                        if (showSnackbar) {
+                            viewModel.notifyMessage("Installed ${AppReleaseInfo.currentVersionLabel}. Check again when online.")
+                        }
+                    }
                 }
+                isCheckingUpdate = false
             }
         }
     }
 
-    LaunchedEffect(currentUserId, autoUpdateEnabled) {
+    // Show full release details once when an installed app upgrades to a new version (e.g. v2.2.0 Build 3)
+    LaunchedEffect(
+        currentUserId,
+        readyData?.settings?.seededDefaults,
+        readyData?.settings?.tutorialCompleted,
+        autoUpdateEnabled
+    ) {
+        val settings = readyData?.settings ?: return@LaunchedEffect
+        val tutorialActive = showTutorialOverlay || (settings.seededDefaults && !settings.tutorialCompleted)
+        if (!tutorialActive && !checkedWhatsNewForSession) {
+            checkedWhatsNewForSession = true
+            if (AppUpdateManager.hasPendingWhatsNew(context, AppReleaseInfo.currentVersionCode)) {
+                if (autoUpdateEnabled) {
+                    activeUpdateDialog = AppUpdateManager.currentInstalledReleaseInfo() to false
+                } else {
+                    lastUpdateStatus = "Updated to ${AppReleaseInfo.currentVersionLabel} — tap Check for Update for details."
+                }
+            }
+        }
         if (autoUpdateEnabled && lastUpdateStatus == null) {
-            val checkedAt = Instant.now()
-                .atZone(TimeZoneCatalog.IST_ZONE)
-                .format(DateTimeFormatter.ofPattern("d MMM, h:mm a", Locale.US))
-            lastUpdateStatus = "Up to date · ${AppReleaseInfo.currentVersionLabel} (Auto-checked $checkedAt IST)"
+            runUpdateCheck(false)
         }
     }
 
@@ -678,6 +722,12 @@ private fun AuthenticatedTutorApp(
                                         onManualUpdateCheck = { runUpdateCheck(true) },
                                         isCheckingUpdate = isCheckingUpdate,
                                         lastUpdateStatus = lastUpdateStatus,
+                                        availableRemoteUpdate = availableRemoteUpdate,
+                                        onViewRemoteUpdateDetails = {
+                                            availableRemoteUpdate?.let { remote ->
+                                                activeUpdateDialog = remote to true
+                                            }
+                                        },
                                         unreadNotificationCount = unreadNotificationCount,
                                         onOpenNotificationsLog = { showNotificationsLog = true },
                                         onConnectOrSyncGoogleCalendar = requestGoogleCalendarConnectWithTag,
@@ -938,6 +988,22 @@ private fun AuthenticatedTutorApp(
                 if (shouldShowTutorial) {
                     OnboardingTutorialDialog(
                         onFinish = { viewModel.dismissTutorial(markCompleted = true) }
+                    )
+                }
+
+                // Update Details / What's New dialog (shown automatically after upgrade or on remote update tap)
+                val shownUpdate = activeUpdateDialog
+                if (shownUpdate != null && !shouldShowTutorial) {
+                    val (releaseInfo, isRemoteUpdate) = shownUpdate
+                    UpdateDetailsDialog(
+                        release = releaseInfo,
+                        isRemoteAvailableUpdate = isRemoteUpdate,
+                        onDismiss = {
+                            if (!isRemoteUpdate) {
+                                AppUpdateManager.markVersionSeen(context, AppReleaseInfo.currentVersionCode)
+                            }
+                            activeUpdateDialog = null
+                        }
                     )
                 }
             }

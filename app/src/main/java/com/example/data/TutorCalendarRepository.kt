@@ -41,6 +41,49 @@ data class CalendarSyncSummary(
     val addedBlocks: List<ScheduleBlock> = emptyList()
 )
 
+/**
+ * Matches synced iCal (.ics) block IDs back to their owning [CalendarLinkConfig.id].
+ * Handles both namespaced IDs ("ics:<linkId>:<uid>") and legacy single-link IDs ("ics:<uid>").
+ */
+object IcsLinkMatcher {
+    private const val ICS_PREFIX = "ics:"
+    const val LEGACY_LINK_ID = "legacy_ics"
+
+    fun extractOwnerLinkId(externalEventId: String?): String? {
+        val raw = externalEventId?.trim().orEmpty()
+        if (!raw.startsWith(ICS_PREFIX, ignoreCase = true)) return null
+        val remainder = raw.substring(ICS_PREFIX.length)
+        if (remainder.isBlank()) return null
+        val separatorIdx = remainder.indexOf(':')
+        return when {
+            separatorIdx > 0 -> remainder.substring(0, separatorIdx).trim().ifBlank { null }
+            separatorIdx == 0 -> null
+            else -> LEGACY_LINK_ID
+        }
+    }
+
+    fun matchesLink(externalEventId: String?, linkId: String): Boolean {
+        if (linkId.isBlank()) return false
+        val owner = extractOwnerLinkId(externalEventId) ?: return false
+        return owner.equals(linkId.trim(), ignoreCase = true)
+    }
+
+    fun isOrphanedIcsBlock(
+        syncOrigin: String?,
+        externalEventId: String?,
+        activeLinkIds: Set<String>
+    ): Boolean {
+        val normalizedOrigin = syncOrigin?.trim().orEmpty()
+        val rawExt = externalEventId?.trim().orEmpty()
+        val isIcsBlock = normalizedOrigin.equals(SyncOrigin.ICS_LINK.name, ignoreCase = true) ||
+            rawExt.startsWith(ICS_PREFIX, ignoreCase = true)
+        if (!isIcsBlock) return false
+        if (activeLinkIds.isEmpty()) return true
+        val owner = extractOwnerLinkId(rawExt) ?: return true
+        return activeLinkIds.none { it.equals(owner, ignoreCase = true) }
+    }
+}
+
 class TutorCalendarRepository(
     private val db: FirebaseFirestore,
     private val auth: FirebaseAuth = Firebase.auth
@@ -349,7 +392,8 @@ class TutorCalendarRepository(
 
     /**
      * Reconciles externally fetched events (Google Calendar API or multi-link iCal .ics feeds) into Firestore.
-     * Supports per-calendar company tagging ([defaultSourceId]) and scoped prefix cleanup ([externalIdPrefixFilter]).
+     * Supports per-calendar company tagging ([defaultSourceId]), scoped link matching ([icsLinkIdFilter] /
+     * [externalIdPrefixFilter]), and cancellation checks ([shouldAbort]) so stale syncs cannot restore deleted links.
      */
     suspend fun reconcileSyncedEvents(
         userId: String,
@@ -359,7 +403,9 @@ class TutorCalendarRepository(
         windowEndIst: LocalDate,
         defaultSourceId: String = GOOGLE_CALENDAR_SOURCE_ID,
         externalIdPrefixFilter: String? = null,
-        updateExistingSourceTag: Boolean = false
+        icsLinkIdFilter: String? = null,
+        updateExistingSourceTag: Boolean = false,
+        shouldAbort: () -> Boolean = { false }
     ): Result<CalendarSyncSummary> {
         val path = "users/$userId/blocks"
         return try {
@@ -437,11 +483,12 @@ class TutorCalendarRepository(
                 }
             }
 
-            // Remove stale blocks from this same origin (and optional link prefix) deleted remotely
+            // Remove stale blocks from this same origin (and optional link owner) deleted remotely
             for (existing in existingBlocks) {
                 if (existing.syncOrigin != origin) continue
                 val extId = existing.externalEventId ?: continue
-                if (externalIdPrefixFilter != null && !extId.startsWith(externalIdPrefixFilter)) continue
+                if (icsLinkIdFilter != null && !IcsLinkMatcher.matchesLink(extId, icsLinkIdFilter)) continue
+                if (icsLinkIdFilter == null && externalIdPrefixFilter != null && !extId.startsWith(externalIdPrefixFilter)) continue
                 if (extId in seenExternalIds) continue
 
                 val inSyncedWindow = when (existing.recurrenceType) {
@@ -458,7 +505,14 @@ class TutorCalendarRepository(
                 }
             }
 
+            if (shouldAbort()) {
+                return Result.success(CalendarSyncSummary(0, 0, 0, totalFetched = 0))
+            }
+
             ops.chunked(400).forEach { chunk ->
+                if (shouldAbort()) {
+                    return Result.success(CalendarSyncSummary(0, 0, 0, totalFetched = 0))
+                }
                 val batch = db.batch()
                 chunk.forEach { applyOp -> applyOp(batch) }
                 batch.commit().await()
@@ -518,11 +572,38 @@ class TutorCalendarRepository(
         val path = "users/$userId/blocks"
         return try {
             val uid = requireUserId(userId)
-            val prefix = "ics:${linkId}:"
             val snap = blocksColRef(uid).get().await()
             val toDelete = snap.documents.filter { doc ->
-                val ext = doc.getString("externalEventId") ?: ""
-                ext.startsWith(prefix) || (linkId == "legacy_ics" && ext.startsWith("ics:") && !ext.removePrefix("ics:").contains(":"))
+                val ext = doc.getString("externalEventId")
+                IcsLinkMatcher.matchesLink(ext, linkId)
+            }
+            toDelete.chunked(400).forEach { chunk ->
+                val batch = db.batch()
+                chunk.forEach { doc -> batch.delete(doc.reference) }
+                batch.commit().await()
+            }
+            Result.success(toDelete.size)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, path)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Immediately removes every ICS_LINK block (across all dates, past & future) whose owning
+     * link ID is not present in [activeLinkIds]. Never touches Google Calendar or manual blocks.
+     */
+    suspend fun removeOrphanedIcsBlocks(userId: String, activeLinkIds: Set<String>): Result<Int> {
+        val path = "users/$userId/blocks"
+        return try {
+            val uid = requireUserId(userId)
+            val snap = blocksColRef(uid).get().await()
+            val toDelete = snap.documents.filter { doc ->
+                val syncOrigin = doc.getString("syncOrigin")
+                val ext = doc.getString("externalEventId")
+                IcsLinkMatcher.isOrphanedIcsBlock(syncOrigin, ext, activeLinkIds)
             }
             toDelete.chunked(400).forEach { chunk ->
                 val batch = db.batch()

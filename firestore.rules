@@ -7,6 +7,12 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // Read-only release metadata for in-app update details (no client writes)
+    match /app_meta/{docId} {
+      allow get: if isSignedIn() && docId == 'latest_release';
+      allow list, write: if false;
+    }
+
     // Reusable hardened security helpers
     function isSignedIn() {
       return request.auth != null;

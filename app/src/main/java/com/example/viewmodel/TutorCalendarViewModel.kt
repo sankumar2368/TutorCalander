@@ -27,6 +27,7 @@ import java.time.LocalDate
 import java.time.YearMonth
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -157,6 +158,7 @@ class TutorCalendarViewModel(
     val isPullRefreshing: StateFlow<Boolean> = _isPullRefreshing.asStateFlow()
 
     private val syncInFlight = AtomicBoolean(false)
+    private val linkMutationVersion = AtomicLong(0L)
     private var lastResumeSyncEpochMs: Long = 0L
 
     // Access token kept strictly in memory (never logged or persisted to disk)
@@ -811,10 +813,16 @@ class TutorCalendarViewModel(
 
         viewModelScope.launch {
             _isSyncingCalendar.value = true
+            val mutationEpoch = linkMutationVersion.incrementAndGet()
             try {
                 val anchor = _selectedDateIst.value
                 val windowStart = anchor.minusDays(7)
                 val windowEnd = anchor.plusDays(90)
+
+                // Immediately clear any stale/orphaned blocks from previously removed or disabled links
+                val previousEnabledIds = existingLinks.filter { it.enabled }.map { it.id }.toSet()
+                repository.removeOrphanedIcsBlocks(currentUserId, previousEnabledIds).getOrThrow()
+
                 val parsedEvents = icsSyncService.fetchAndParseIcsUrl(
                     icsUrl = newLink.url,
                     windowStartIst = windowStart,
@@ -836,9 +844,14 @@ class TutorCalendarViewModel(
                     windowStartIst = windowStart,
                     windowEndIst = windowEnd,
                     defaultSourceId = newLink.sourceId,
-                    externalIdPrefixFilter = "ics:${newLink.id}:",
-                    updateExistingSourceTag = true
+                    icsLinkIdFilter = newLink.id,
+                    updateExistingSourceTag = true,
+                    shouldAbort = { linkMutationVersion.get() != mutationEpoch }
                 ).getOrThrow()
+
+                // Guarantee no orphaned blocks remain after link list update
+                val updatedEnabledIds = updatedLinks.filter { it.enabled }.map { it.id }.toSet()
+                repository.removeOrphanedIcsBlocks(currentUserId, updatedEnabledIds)
 
                 _snackbarMessage.tryEmit(
                     "Linked \"${newLink.label}\": ${summary.totalFetched} event${if (summary.totalFetched == 1) "" else "s"} synced"
@@ -857,16 +870,27 @@ class TutorCalendarViewModel(
     fun removeCalendarLink(linkId: String) {
         val workspace = (uiState.value as? TutorUiState.Ready)?.data ?: return
         val remaining = workspace.settings.effectiveCalendarLinks().filterNot { it.id == linkId }
+        val enabledRemainingIds = remaining.filter { it.enabled }.map { it.id }.toSet()
         viewModelScope.launch {
             _isSyncingCalendar.value = true
+            // Bump epoch first so any in-flight foreground sync cannot resurrect removed blocks
+            linkMutationVersion.incrementAndGet()
             try {
                 repository.updateCalendarSyncMetadata(
                     userId = currentUserId,
                     calendarLinks = remaining,
                     calendarIcsUrl = remaining.firstOrNull()?.url ?: ""
                 ).getOrThrow()
-                repository.removeBlocksForIcsLink(currentUserId, linkId)
-                _snackbarMessage.tryEmit("Calendar link removed")
+                val removedCount = repository.removeOrphanedIcsBlocks(
+                    userId = currentUserId,
+                    activeLinkIds = enabledRemainingIds
+                ).getOrThrow()
+                val msg = if (removedCount > 0) {
+                    "Calendar link removed · $removedCount blocked event${if (removedCount == 1) "" else "s"} cleared"
+                } else {
+                    "Calendar link removed"
+                }
+                _snackbarMessage.tryEmit(msg)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -882,11 +906,34 @@ class TutorCalendarViewModel(
         val updated = workspace.settings.effectiveCalendarLinks().map {
             if (it.id == linkId) it.copy(enabled = enabled) else it
         }
+        val activeIds = updated.filter { it.enabled }.map { it.id }.toSet()
         viewModelScope.launch {
-            repository.updateCalendarSyncMetadata(
-                userId = currentUserId,
-                calendarLinks = updated
-            )
+            _isSyncingCalendar.value = true
+            linkMutationVersion.incrementAndGet()
+            try {
+                repository.updateCalendarSyncMetadata(
+                    userId = currentUserId,
+                    calendarLinks = updated
+                ).getOrThrow()
+                val removedCount = repository.removeOrphanedIcsBlocks(
+                    userId = currentUserId,
+                    activeLinkIds = activeIds
+                ).getOrThrow()
+                if (!enabled) {
+                    val msg = if (removedCount > 0) {
+                        "Link paused · $removedCount blocked event${if (removedCount == 1) "" else "s"} cleared"
+                    } else {
+                        "Calendar link paused"
+                    }
+                    _snackbarMessage.tryEmit(msg)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _snackbarMessage.tryEmit(e.localizedMessage ?: "Could not update calendar link")
+            } finally {
+                _isSyncingCalendar.value = false
+            }
             if (enabled) {
                 syncAllCalendars(silent = false)
             }
@@ -899,6 +946,7 @@ class TutorCalendarViewModel(
             if (it.id == linkId) it.copy(sourceId = newSourceId) else it
         }
         viewModelScope.launch {
+            linkMutationVersion.incrementAndGet()
             repository.updateCalendarSyncMetadata(
                 userId = currentUserId,
                 calendarLinks = updated
@@ -922,15 +970,25 @@ class TutorCalendarViewModel(
         val settings = workspace.settings
         val token = _googleCalendarToken.value
         val activeLinks = settings.effectiveCalendarLinks().filter { it.enabled }
+        val activeLinkIds = activeLinks.map { it.id }.toSet()
         val hasGoogle = settings.googleCalendarSyncEnabled && !token.isNullOrBlank()
+        val hasOrphanIcsBlocks = workspace.blocks.any { block ->
+            com.example.data.IcsLinkMatcher.isOrphanedIcsBlock(
+                syncOrigin = block.syncOrigin.name,
+                externalEventId = block.externalEventId,
+                activeLinkIds = activeLinkIds
+            )
+        }
 
-        if (!hasGoogle && activeLinks.isEmpty()) {
+        if (!hasGoogle && activeLinks.isEmpty() && !hasOrphanIcsBlocks) {
             if (!silent && !isPullToRefresh) {
                 _snackbarMessage.tryEmit("Connect Google Calendar or add a calendar link first.")
             }
             return
         }
         if (!syncInFlight.compareAndSet(false, true)) return
+
+        val syncEpoch = linkMutationVersion.get()
 
         viewModelScope.launch {
             if (isPullToRefresh) {
@@ -939,6 +997,13 @@ class TutorCalendarViewModel(
                 _isSyncingCalendar.value = true
             }
             try {
+                // Purge any orphaned ICS blocks from previously removed or disabled links first
+                val orphansRemoved = if (linkMutationVersion.get() == syncEpoch) {
+                    repository.removeOrphanedIcsBlocks(currentUserId, activeLinkIds).getOrDefault(0)
+                } else {
+                    0
+                }
+
                 val anchor = _selectedDateIst.value
                 val windowStart = anchor.minusDays(7)
                 val windowEndGoogle = anchor.plusDays(60)
@@ -972,7 +1037,8 @@ class TutorCalendarViewModel(
                                         windowStartIst = windowStart,
                                         windowEndIst = windowEndGoogle,
                                         defaultSourceId = settings.googleCalendarSourceId,
-                                        updateExistingSourceTag = forceUpdateSourceTags
+                                        updateExistingSourceTag = forceUpdateSourceTags,
+                                        shouldAbort = { linkMutationVersion.get() != syncEpoch }
                                     ).getOrThrow()
                                     FeedOutcome(
                                         fetched = summary.totalFetched,
@@ -1001,7 +1067,9 @@ class TutorCalendarViewModel(
                                         linkId = link.id,
                                         assignedSourceId = link.sourceId
                                     )
-                                    val prefix = if (link.id == "legacy_ics") "ics:" else "ics:${link.id}:"
+                                    if (linkMutationVersion.get() != syncEpoch) {
+                                        return@async FeedOutcome()
+                                    }
                                     val summary = repository.reconcileSyncedEvents(
                                         userId = currentUserId,
                                         origin = SyncOrigin.ICS_LINK,
@@ -1009,8 +1077,9 @@ class TutorCalendarViewModel(
                                         windowStartIst = windowStart,
                                         windowEndIst = windowEndIcs,
                                         defaultSourceId = link.sourceId,
-                                        externalIdPrefixFilter = prefix,
-                                        updateExistingSourceTag = forceUpdateSourceTags
+                                        icsLinkIdFilter = link.id,
+                                        updateExistingSourceTag = forceUpdateSourceTags,
+                                        shouldAbort = { linkMutationVersion.get() != syncEpoch }
                                     ).getOrThrow()
                                     FeedOutcome(
                                         fetched = summary.totalFetched,
@@ -1029,11 +1098,11 @@ class TutorCalendarViewModel(
                 }
 
                 val totalFetched = outcomes.sumOf { it.fetched }
-                val totalChanges = outcomes.sumOf { it.added + it.updated + it.removed }
+                val totalChanges = orphansRemoved + outcomes.sumOf { it.added + it.updated + it.removed }
                 val firstError = outcomes.firstNotNullOfOrNull { it.error }
 
                 // Only write sync timestamp when events actually changed — avoids screen recomposition flicker!
-                if (totalChanges > 0) {
+                if (totalChanges > 0 && linkMutationVersion.get() == syncEpoch) {
                     repository.updateCalendarSyncMetadata(
                         userId = currentUserId,
                         lastCalendarSyncAt = System.currentTimeMillis()
